@@ -16,7 +16,7 @@ final class ModelStream: NSObject, URLSessionDataDelegate {
   var failed: Error?
   let onLine: (String) -> Void
   let onEnd: (Error?) -> Void
-  init(request: URLRequest, maxBytes: Int = 12_000_000, idleTimeout: Double = 180, resourceTimeout: Double = 600, onLine: @escaping (String) -> Void, onEnd: @escaping (Error?) -> Void) {
+  init(request: URLRequest, maxBytes: Int = Int.max, idleTimeout: Double = 180, resourceTimeout: Double = 600, onLine: @escaping (String) -> Void, onEnd: @escaping (Error?) -> Void) {
     self.maxBytes = maxBytes
     self.onLine = onLine
     self.onEnd = onEnd

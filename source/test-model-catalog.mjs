@@ -76,6 +76,9 @@ const settings = {
   apiKey: "",
 };
 const context = vm.createContext({
+  desktopPlatform: "linux",
+  rememberCredential: async () => {},
+  restoreCredential: async () => "",
   URL,
   Map,
   Set,

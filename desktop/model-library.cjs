@@ -420,9 +420,11 @@ class ModelLibrary {
     }
     const binary = await this.binary();
     if (!binary) throw Error("Install the local engine first.");
-    const max = Number(a.maxLoaded || 3);
-    if (!Number.isInteger(max) || max < 1 || max > 64)
-      throw Error("Choose between 1 and 64 loaded models.");
+    const max = Number(a.maxLoaded ?? 0);
+    if (!Number.isInteger(max) || max < 0)
+      throw Error(
+        "Loaded model preference must be zero (runtime configuration) or a positive integer.",
+      );
     await fs.mkdir(path.join(this.root, "models"), { recursive: true });
     const managed = binary.startsWith(this.root + path.sep);
     const p = spawn(binary, ["serve"], {
@@ -430,7 +432,7 @@ class ModelLibrary {
       env: {
         ...process.env,
         OLLAMA_HOST: "127.0.0.1:11435",
-        OLLAMA_MAX_LOADED_MODELS: String(max),
+        ...(max > 0 ? { OLLAMA_MAX_LOADED_MODELS: String(max) } : {}),
         ...(managed ? { OLLAMA_MODELS: path.join(this.root, "models") } : {}),
       },
       stdio: "ignore",

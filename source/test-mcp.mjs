@@ -128,3 +128,39 @@ try {
 } finally {
   await new Promise((resolve) => server.close(resolve));
 }
+
+const github = await import("./web/advanced-engine.mjs");
+assert.equal(
+  github.githubRepository(" Chosenbrain-BBH/chosenbbh "),
+  "Chosenbrain-BBH/chosenbbh",
+);
+assert.throws(() => github.githubRepository("owner/repo/extra"), /repository/);
+assert.deepEqual(
+  github.githubScopedParameters("Chosenbrain-BBH/chosenbbh", {
+    name: "list_branches",
+    arguments: { perPage: 10 },
+  }).arguments,
+  { perPage: 10, owner: "Chosenbrain-BBH", repo: "chosenbbh" },
+);
+assert.throws(
+  () =>
+    github.githubScopedParameters("Chosenbrain-BBH/chosenbbh", {
+      arguments: { owner: "other", repo: "chosenbbh" },
+    }),
+  /scoped/,
+);
+assert(
+  github.githubRepositoryTool({
+    inputSchema: {
+      properties: { owner: { type: "string" }, repo: { type: "string" } },
+    },
+  }),
+);
+assert(
+  !github.githubRepositoryTool({
+    inputSchema: { properties: { query: { type: "string" } } },
+  }),
+);
+console.log(
+  "PASS: project GitHub connection only offers repository-scoped tools and binds owner/repo outside model arguments.",
+);

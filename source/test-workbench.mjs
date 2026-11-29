@@ -111,8 +111,10 @@ for (const file of [
   script += "\n" + text;
 }
 script +=
-  "\nconst actualSendForTest=send; const actualReviewForTest=reviewAction;globalThis.api={coreTool:tool,reviewReal:actualReviewForTest,sendReal:actualSendForTest,queueImage,init:featureInit,tool:advancedTool,persisted,runGoal,getDesk:()=>desk,getCurrent:()=>current,setCurrent:c=>current=c,setProject:p=>project=p,setSettings:s=>settings={...settings,...s},setReview:fn=>reviewAction=fn,setSend:fn=>send=fn,setNative:fn=>native=fn,nextEpoch:()=>taskEpoch++,pendingImages:()=>pendingComputerImages,extraSystem,allTools,openTour,getTourStep:()=>tourStep,tourCount:()=>tourSteps.length};";
+  "\nconst actualSendForTest=send; const actualEditForTest=approveEdit; const actualCommandForTest=approveCommand; const actualReviewForTest=reviewAction;globalThis.api={coreTool:tool,reviewReal:actualReviewForTest,sendReal:actualSendForTest,queueImage,init:featureInit,tool:advancedTool,persisted,runGoal,getDesk:()=>desk,getCurrent:()=>current,setCurrent:c=>current=c,setProject:p=>project=p,setSettings:s=>settings={...settings,...s},setReview:fn=>reviewAction=fn,setSend:fn=>send=fn,setNative:fn=>native=fn,nextEpoch:()=>taskEpoch++,pendingImages:()=>pendingComputerImages,extraSystem,allTools,openTour,getTourStep:()=>tourStep,tourCount:()=>tourSteps.length};";
 vm.runInContext(script, context);
+assert.equal(vm.runInContext("defaults.recoveryPolicy", context), "continue");
+vm.runInContext('defaults.recoveryPolicy="pause"', context);
 const api = context.api;
 api.init({});
 api.setProject({ path: "/fixture", name: "fixture" });
@@ -762,9 +764,7 @@ assert.equal(
 assert(
   api
     .getCurrent()
-    .display.some((m) =>
-      /cannot confirm that the project is working/.test(m.content),
-    ),
+    .display.some((m) => /investigation is incomplete/i.test(m.content)),
 );
 
 vm.runInContext(
@@ -800,17 +800,17 @@ const range = await api.coreTool(
 );
 assert.equal(range.partial, true);
 assert.equal(range.start_line, 1);
-assert.equal(range.end_line, 150);
-assert.equal(range.next_line, 151);
+assert(range.end_line > 300);
+assert.equal(range.next_line, range.end_line + 1);
 const nextRange = await api.coreTool(
   {
     name: "read_file",
-    args: { path: "large.py", start_line: 151, line_count: 100 },
+    args: { path: "large.py", start_line: range.next_line, line_count: 100 },
   },
   "ask",
 );
-assert(nextRange.content.startsWith("line 151 "));
-assert.equal(nextRange.end_line, 250);
+assert(nextRange.content.startsWith(`line ${range.next_line} `));
+assert.equal(nextRange.end_line, Math.min(500, range.end_line + 100));
 assert.equal(nextRange.hash, "full-file-hash");
 console.log(
   "PASS: real file tool returns correct bounded ranges and full-file revision hashes for large sources.",
@@ -829,9 +829,10 @@ vm.runInContext(
     progressRequests++;
     if(progressRequests<=3)return {message:{content:"",tool_calls:[{function:{name:"read_file",arguments:{path:"src/app.py"}}}]}};
     const format=request.body.format;
-    if(format && !format.anyOf.some(x=>x.properties.action.const==="read_file"))focusSeen=true;
-    if(progressRequests===4)return {message:{content:JSON.stringify({action:"request_command",arguments:{command:"python3 -m unittest",reason:"Validate the inspected behavior"}})}};
-    return {message:{content:JSON.stringify({action:"finish",message:"The requested validation finished: the actual command returned two passing checks."})}};
+    if(request.body.tools && !request.body.tools.some(x=>x.function.name==="read_file"))focusSeen=true;
+    if(progressRequests===4 && format)throw Error("Repetition must preserve native tool calling");
+    if(progressRequests===4)return {message:{tool_calls:[{function:{name:"request_command",arguments:{command:"python3 -m unittest",reason:"Validate the inspected behavior"}}}]}};
+    return {message:{content:"The requested validation finished: the actual command returned two passing checks."}};
   };
   current={id:"progress",mode:"build",messages:[],display:[],created:Date.now()};
   $("prompt").value="Inspect the implementation and run the existing checks.";
@@ -863,8 +864,8 @@ vm.runInContext(
   modelRequest=async request=>{
     uniqueRounds++;
     if(uniqueRounds===1)return {message:{tool_calls:Array.from({length:6},(_,i)=>({function:{name:"read_file",arguments:{path:"src/module"+i+".py"}}}))}};
-    if(uniqueRounds===2){if(request.body.format.anyOf.some(x=>x.properties.action.const==="read_file"))throw Error("Exploration not bounded");return {message:{content:JSON.stringify({action:"request_command",arguments:{command:"python checks.py",reason:"Run verification"}})}};}
-    return {message:{content:JSON.stringify({action:"finish",message:"The actual verification command passed."})}};
+    if(uniqueRounds===2){if(request.body.tools.some(x=>x.function.name==="read_file"))throw Error("Exploration not bounded");return {message:{tool_calls:[{function:{name:"request_command",arguments:{command:"python checks.py",reason:"Run verification"}}}]}};}
+    return {message:{content:"The actual verification command passed."}};
   };
   current={id:"unique-discovery",mode:"build",messages:[],display:[],created:Date.now()};$("prompt").value="Inspect the modules and run the existing checks.";
 `,
@@ -910,8 +911,8 @@ vm.runInContext(
   modelRequest=async request=>{
     blockerRequests++;
     const format=request.body.format;
-    if(format?.anyOf.length===1)return {message:{content:JSON.stringify({action:"finish",message:"The local check is blocked by DATABASE_URL and MANIFEST_PATH. No live deployment was verified. Which deployment and existing configuration paths should be used?"})}};
-    if(blockerRequests===4)return {message:{content:JSON.stringify({action:"request_command",arguments:{command:"python check.py",reason:"Check readiness"}})}};
+    if(!request.body.tools && !format)return {message:{content:"The local check is blocked by DATABASE_URL and MANIFEST_PATH. No live deployment was verified. Which deployment and existing configuration paths should be used?"}};
+    if(blockerRequests===4)return {message:{tool_calls:[{function:{name:"request_command",arguments:{command:"python check.py",reason:"Check readiness"}}}]}};
     if(format)return {message:{content:JSON.stringify({action:"read_file",arguments:{path:"src/app.py"}})}};
     return {message:{tool_calls:[{function:{name:"read_file",arguments:{path:"src/app.py"}}}]}};
   };
@@ -1293,4 +1294,967 @@ assert.equal(
 );
 console.log(
   "PASS: actual saved-connection switching preserves identity/theme/instructions, isolates endpoint keys and reuses them only in session.",
+);
+
+// A replaced credential must survive leaving and returning to a saved profile.
+await vm.runInContext(
+  `(async () => {
+  settings.apiKey='replacement-key';
+  await rememberCredential();
+  await useConnection({id:'second',name:'Second',settings:{provider:'openai',endpoint:'https://second.example/v1',model:'fixture-model'}});
+  await useConnection({id:'first',name:'First',settings:{provider:'openai',endpoint:'https://first.example/v1',model:'fixture-model'}});
+})()`,
+  context,
+);
+assert.equal(vm.runInContext("settings.apiKey", context), "replacement-key");
+await vm.runInContext(
+  `(async () => { settings.apiKey=''; await rememberCredential(); })()`,
+  context,
+);
+assert.equal(
+  vm.runInContext("connectionKeys.has(connectionKey(settings))", context),
+  false,
+);
+assert.equal(
+  JSON.stringify(api.persisted()).includes("replacement-key"),
+  false,
+);
+console.log(
+  "PASS: replacing and forgetting credentials updates saved-profile session caches without persisting secrets in state.",
+);
+
+vm.runInContext(
+  `
+  access.files=true;cancelled=false;busy=false;imageAttachments=[];attachments=[];
+  settings={...defaults,model:"abyss-fixture",streaming:false,rounds:12};
+  project={path:"/fixture",name:"fixture"};files=["README.md"];
+  globalThis.docReads=0;globalThis.docSummary=false;
+  native=async action=>{if(action==="readFile"){docReads++;return {path:"README.md",content:"This project manages tasks.",hash:"docs"};}return {};};
+  modelRequest=async request=>{
+    if(!request.body.tools && !request.body.format){docSummary=true;return {message:{content:"According to README.md, this project manages tasks. Runtime behavior was not tested."}};}
+    return {message:{content:"",tool_calls:[{function:{name:"read_file",arguments:{path:"README.md"}}}]}};
+  };
+  current={id:"docs-recovery",mode:"ask",messages:[],display:[],created:Date.now()};
+  $("prompt").value="Read the project documentation and explain its capabilities.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.docReads, 1);
+assert.equal(context.docSummary, true);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) => /this project manages tasks/.test(m.content)),
+);
+assert(
+  !api
+    .getCurrent()
+    .display.some((m) => /read 0|investigation is incomplete/i.test(m.content)),
+);
+console.log(
+  "PASS: read-only documentation loops conclude from successful reads without false zero-file failures.",
+);
+
+vm.runInContext(
+  `
+  access.files=true;cancelled=false;busy=false;imageAttachments=[];attachments=[];
+  settings={...defaults,model:"repair-fixture",protocol:"text",streaming:false,rounds:12};
+  project={path:"/fixture",name:"fixture"};files=["src/a.py"];
+  globalThis.repairedReads=0;globalThis.repairTurns=0;
+  native=async action=>{if(action==="readFile"){repairedReads++;return {content:"value = "+repairedReads,hash:"h"+repairedReads};}return {};};
+  modelRequest=async request=>{
+    repairTurns++;
+    if(repairTurns<=8)return {message:{content:JSON.stringify(repairTurns%2
+      ? {action:"read_file",arguments:null}
+      : {action:"read_file",arguments:{path:"src/file"+repairTurns+".py"}})}};
+    return {message:{content:JSON.stringify({action:"finish",message:"Inspected four distinct files successfully."})}};
+  };
+  current={id:"consecutive-repair",mode:"build",messages:[],display:[],created:Date.now()};
+  $("prompt").value="Inspect the project files and explain them without edits or commands.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(
+  context.repairedReads,
+  4,
+  "Successful actions reset consecutive format-failure count",
+);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) => /Inspected four distinct/.test(m.content)),
+);
+assert(
+  !api
+    .getCurrent()
+    .display.some((m) => /could not produce a usable tool/.test(m.content)),
+);
+console.log(
+  "PASS: separated format failures do not exhaust recovery after successful actions.",
+);
+
+// Session Full access follows the actual edit/command paths without review cards.
+vm.runInContext(
+  `
+  reviewAction=actualReviewForTest; approveEdit=actualEditForTest; approveCommand=actualCommandForTest; cancelled=false; busy=false; approval=null;
+  current={id:"full-access",mode:"build",messages:[],display:[],created:Date.now()};
+  project=null; access.computerAccess=true; computerSession={enabled:true,home:"/fixture"};
+  globalThis.fullCalls=[];
+  native=async (name,args)=>{
+    fullCalls.push(name);
+    if(name==="prepareWrite")return {id:"full-write",path:args.path,before:"old",after:args.content,hash:"fixture",exists:true};
+    if(name==="applyWrite")return {status:"saved",path:"fixture.txt"};
+    if(name==="prepareCommand")return {id:"full-command",command:args.command,cwd:"/fixture"};
+    if(name==="executeCommand")return {exit_code:0,output:"verified fixture"};
+    if(name==="undo")return {status:"restored"};
+    throw Error("Unexpected Full access native call: "+name);
+  };
+`,
+  context,
+);
+const automaticEdit = await vm.runInContext(
+  'approveEdit({path:"fixture.txt",content:"new",expected_hash:"fixture",reason:"Fixture edit"})',
+  context,
+);
+assert.equal(automaticEdit.status, "saved");
+const automaticCommand = await vm.runInContext(
+  'approveCommand({command:"python3 check_fixture.py",reason:"Fixture check",confirmation:"May I run this check?"})',
+  context,
+);
+assert.equal(automaticCommand.exit_code, 0);
+assert(
+  context.fullCalls.includes("applyWrite") &&
+    context.fullCalls.includes("executeCommand"),
+);
+assert.equal(vm.runInContext("approval", context), null);
+assert(
+  descendantsForReview(nodes.get("messages")).some(
+    (n) => n.textContent === "↶ Undo this save",
+  ),
+);
+let routineCalls = 0;
+await api.reviewReal(
+  "Perform one computer action",
+  { operation: "press" },
+  async () => {
+    routineCalls++;
+    return { status: "performed" };
+  },
+);
+assert.equal(routineCalls, 1);
+const fullComputerCommand = await api.reviewReal(
+  "Run a command?",
+  { command: "echo fixture", confirmation: "Allow this command?" },
+  async () => {
+    routineCalls++;
+    return { exit_code: 0, output: "fixture" };
+  },
+);
+assert.equal(fullComputerCommand.exit_code, 0);
+assert.equal(routineCalls, 2);
+let sensitiveCalls = 0;
+const stillReviewed = api.reviewReal(
+  "Perform one computer action",
+  { confirmation: "Allow the named sensitive fixture action?" },
+  async () => {
+    sensitiveCalls++;
+    return { status: "performed" };
+  },
+);
+assert.equal((await stillReviewed).status, "performed");
+assert.equal(sensitiveCalls, 1);
+vm.runInContext("access.computerAccess=false;computerSession=null;", context);
+const offCommand = vm.runInContext(
+  'approveCommand({command:"python3 check_fixture.py",reason:"Fixture check"})',
+  context,
+);
+await new Promise((resolve) => setImmediate(resolve));
+const runsBefore = context.fullCalls.filter(
+  (n) => n === "executeCommand",
+).length;
+await descendantsForReview(nodes.get("messages").children.at(-1))
+  .find((n) => n.textContent === "Reject")
+  .onclick();
+assert.equal((await offCommand).status, "rejected");
+assert.equal(
+  context.fullCalls.filter((n) => n === "executeCommand").length,
+  runsBefore,
+);
+// A prepared command cannot execute after revocation or Stop while preparation awaited.
+vm.runInContext(
+  `
+  access.computerAccess=true;computerSession={enabled:true};cancelled=false;
+  native=async (name,args)=>{
+    if(name==="prepareCommand")return new Promise(resolve=>globalThis.finishPreparation=resolve);
+    if(name==="executeCommand")throw Error("Revoked command executed");
+  };
+  globalThis.preparingCommand=approveCommand({command:"python3 check_fixture.py"});
+  access.computerAccess=false;computerSession=null;cancelled=true;taskEpoch++;
+  finishPreparation({id:"revoked",command:"python3 check_fixture.py",cwd:"/fixture"});
+`,
+  context,
+);
+assert.match((await context.preparingCommand).error, /Stopped/);
+assert.equal(api.persisted().access, undefined);
+console.log(
+  "PASS: Full access edits and commands execute without approval, retain undo/output, sensitive confirmation fields also execute under the trusted grant, off restores command review, and revocation prevents prepared execution.",
+);
+vm.runInContext(
+  `
+  cancelled=false;busy=false;access.computerAccess=false;computerSession=null;computerBaseCapabilities=null;
+  access.files=false;access.edits=false;access.commands=false;access.git=false;
+  native=async (name,args)=>({enabled:args.enabled,home:"/fixture"});
+`,
+  context,
+);
+await context.changeComputerAccess(true);
+assert.equal(
+  vm.runInContext(
+    "access.files && access.edits && access.commands && access.git",
+    context,
+  ),
+  true,
+);
+await context.changeComputerAccess(true);
+await context.changeComputerAccess(false);
+assert.equal(
+  vm.runInContext(
+    "access.files || access.edits || access.commands || access.git",
+    context,
+  ),
+  false,
+);
+console.log(
+  "PASS: Full access enables file/edit/command capabilities and restores prior disabled capabilities, including repeated on requests.",
+);
+// Granting access while busy resumes a waiting command only once, even if the grant is requested twice.
+vm.runInContext(
+  `
+  current={id:"grant-pending",mode:"build",messages:[],display:[],created:Date.now()};
+  access.computerAccess=false;computerSession=null;computerBaseCapabilities=null;
+  busy=true;cancelled=false;globalThis.resumedExecutions=0;
+  native=async(name,args)=>{
+    if(name==="setComputerAccess")return {enabled:args.enabled,home:"/fixture"};
+    if(name==="prepareCommand")return {id:"pending-once",command:args.command,cwd:"/fixture"};
+    if(name==="executeCommand"){resumedExecutions++;return new Promise(resolve=>globalThis.finishResumedCommand=resolve);}
+    throw Error("Unexpected pending-command call: "+name);
+  };
+  globalThis.pendingOnce=approveCommand({command:"echo once",confirmation:"Allow this command?"});
+`,
+  context,
+);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(context.resumedExecutions, 0);
+await context.changeComputerAccess(true);
+await context.changeComputerAccess(true);
+assert.equal(context.resumedExecutions, 1);
+context.finishResumedCommand({ exit_code: 0, output: "once" });
+assert.equal((await context.pendingOnce).exit_code, 0);
+assert.equal(vm.runInContext("approval", context), null);
+assert.equal(nodes.get("computerAccessSwitch").checked, true);
+assert.match(nodes.get("computerAccessLabel").textContent, /Full access/);
+console.log(
+  "PASS: enabling Full access during a task continues its pending command exactly once, with switch and native grant in agreement.",
+);
+// Small context + Full access must not stop on schema overhead or the old 12-round ceiling.
+vm.runInContext(
+  `
+  cancelled=false;busy=false;approval=null;tool=originalToolForDesktopRegression;
+  access.files=true;access.edits=true;access.commands=true;access.git=true;
+  access.computerAccess=true;access.computer=true;access.browser=true;computerSession={enabled:true,home:"/fixture"};
+  settings={...defaults,model:"context-fixture",streaming:false,context:4096,rounds:0};
+  project={path:"/fixture",name:"fixture"};files=Array.from({length:1600},(_,i)=>"src/module-"+i+".py");attachments=[];imageAttachments=[];
+  globalThis.contextReads=0;globalThis.selectedCatalog=false;globalThis.contextRequests=0;
+  native=async(name,args)=>{if(name==="readFile"){contextReads++;return {path:args.path,content:"module "+args.path+" ".repeat(4000),hash:"hash-"+contextReads};}return {};};
+  modelRequest=async request=>{
+    contextRequests++;
+    const offered=request.body.tools?.map(t=>t.function.name)||[];
+    if(!selectedCatalog && offered.includes("cymalika_tools")){selectedCatalog=true;return {message:{tool_calls:[{function:{name:"cymalika_tools",arguments:{names:["read_file"]}}}]}};}
+    if(contextReads<14)return {message:{tool_calls:[{function:{name:"read_file",arguments:{path:"src/module-"+contextReads+".py"}}}]}};
+    return {message:{content:"I inspected fourteen distinct modules and can now explain the project from those reads."}};
+  };
+  current={id:"adaptive-context",mode:"build",messages:[],display:[],created:Date.now()};
+  $("prompt").value="Read the project modules and explain their documented structure.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.contextReads, 14);
+assert(context.contextRequests > 12);
+assert(context.selectedCatalog);
+assert(
+  api.getCurrent().display.some((m) => /fourteen distinct/.test(m.content)),
+);
+assert(
+  !api
+    .getCurrent()
+    .display.some((m) => /too little room|Context in Settings/.test(m.content)),
+);
+assert(
+  api
+    .getCurrent()
+    .messages.filter((m) => m.role === "tool" && m.name === "read_file")
+    .length === 14,
+);
+console.log(
+  "PASS: actual Full access agent at 4K dynamically selects tools, preserves all fourteen reads and finishes beyond twelve rounds without a context-overhead failure.",
+);
+vm.runInContext(
+  `
+  cancelled=false;busy=false;approval=null;access.computerAccess=false;access.computer=false;access.browser=false;computerSession=null;
+  settings={...defaults,model:"provider-context-fixture",streaming:false,context:8192,rounds:0};
+  project={path:"/fixture",name:"fixture"};files=["README.md"];attachments=[];imageAttachments=[];
+  globalThis.providerRetries=0;
+  native=async(name,args)=> name==="readFile" ? {path:args.path,content:"Fixture documentation for this project",hash:"readme-hash"}:{};
+  modelRequest=async request=>{
+    providerRetries++;
+    if(providerRetries===1)throw Error("maximum context length exceeded");
+    if(request.body.options.num_ctx!==4096)throw Error("Provider context was not reduced");
+    if(providerRetries===2)return {message:{tool_calls:[{function:{name:"read_file",arguments:{path:"README.md"}}}]}};
+    return {message:{content:"The README documents the fixture project. This answer is based on that documentation only."}};
+  };
+  current={id:"provider-context",mode:"ask",messages:[],display:[],created:Date.now()};
+  $("prompt").value="Read README.md and summarize its documented contents.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.providerRetries, 3);
+assert.equal(vm.runInContext("settings.context", context), 8192);
+assert(
+  api
+    .getCurrent()
+    .messages.some((m) => m.role === "tool" && m.name === "read_file"),
+);
+assert(
+  api.getCurrent().display.some((m) => /README documents/.test(m.content)),
+);
+console.log(
+  "PASS: provider context rejection shrinks and retries the same task, completes the read, and preserves the user's configured capacity.",
+);
+vm.runInContext(
+  `
+  cancelled=false;busy=false;approval=null;access.files=true;access.computerAccess=true;access.computer=true;access.browser=true;computerSession={enabled:true,home:"/fixture"};
+  settings={...defaults,model:"text-context-fixture",protocol:"text",streaming:false,context:4096,rounds:0};
+  project={path:"/fixture",name:"fixture"};files=["src/one.py"];attachments=[];imageAttachments=[];
+  globalThis.textContextReads=0;globalThis.textCatalogSelected=false;
+  native=async(name,args)=>name==="readFile" ? (textContextReads++,{path:args.path,content:"Fixture implementation",hash:"fixture-hash"}):{};
+  modelRequest=async request=>{
+    if(!textCatalogSelected){textCatalogSelected=true;return {message:{content:JSON.stringify({action:"cymalika_tools",arguments:{names:["read_file"]}})}};}
+    if(!textContextReads)return {message:{content:JSON.stringify({action:"read_file",arguments:{path:"src/one.py"}})}};
+    return {message:{content:JSON.stringify({action:"finish",message:"I read the fixture implementation and can explain it from that evidence."})}};
+  };
+  current={id:"text-context",mode:"build",messages:[],display:[],created:Date.now()};
+  $("prompt").value="Read src/one.py and explain it.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.textContextReads, 1);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) => /read the fixture implementation/.test(m.content)),
+);
+console.log(
+  "PASS: text-action compatibility can select and execute a permitted tool through the compact catalog and finish at 4K context.",
+);
+
+vm.runInContext(
+  `
+  cancelled=false;busy=false;approval=null;access.computerAccess=true;access.computer=true;access.browser=true;computerSession={enabled:true,home:"/fixture"};
+  settings={...defaults,model:"continuation-fixture",protocol:"native",streaming:false,context:8192,rounds:0};
+  project=null;files=[];attachments=[];imageAttachments=[];
+  globalThis.continuationCalls=0;
+  native=async()=>({});
+  modelRequest=async request=>{
+    continuationCalls++;
+    if(continuationCalls===1)return {message:{content:"A verified report with an unfinished"},done_reason:"length"};
+    if(!request.body.messages.some(m=>m.role==="assistant" && m.content.includes("an unfinished")))throw Error("Cut-off report missing from model history");
+    if(!request.body.messages[0].content.includes("Actual report ending"))throw Error("Report ending was not pinned across compaction");
+    if(continuationCalls===2)return {message:{content:""},done_reason:"stop"};
+    return {message:{content:"sentence completed. Report complete; runtime behavior was not tested."},done_reason:"stop"};
+  };
+  current={id:"continuation",mode:"build",messages:[],display:[],created:Date.now()};
+  $("prompt").value="No more tool calls. Use my laptop to write a short report here from supplied notes.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.continuationCalls, 3);
+assert(
+  api
+    .getCurrent()
+    .messages.some(
+      (m) => m.role === "assistant" && m.content.includes("an unfinished"),
+    ),
+);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) =>
+      m.content.includes("Report complete; runtime behavior was not tested."),
+    ),
+);
+assert(!api.getCurrent().display.some((m) => m.role === "error"));
+console.log(
+  "PASS: actual agent retains truncated report text in model history, pins its ending, retries an empty continuation and finishes with the same model.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;access.computerAccess=false;computerSession=null;project=null;files=[];
+ settings={...defaults,model:"existing-empty-fixture",protocol:"native",streaming:false,context:16384,maxTokens:0,rounds:0,recoveryPolicy:"continue"};
+ globalThis.emptyAttempts=0;globalThis.previousTimer=setTimeout;
+ setTimeout=fn=>{Promise.resolve().then(fn);return 1;};
+ modelRequest=async request=>{emptyAttempts++;if(request.body.model!=="existing-empty-fixture"||request.body.options.num_predict!==-1)throw Error("Model switched or automatic output capped");return emptyAttempts<=5?{message:{content:""},done_reason:"length"}:{message:{content:"The same model recovered and completed the answer."},done_reason:"stop"};};
+ current={id:"continuous-empty",mode:"ask",messages:[],display:[],created:Date.now()};$("prompt").value="Without tools, explain an API.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.emptyAttempts, 6);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) => m.content.includes("same model recovered")),
+);
+assert(!api.getCurrent().display.some((m) => m.role === "error"));
+vm.runInContext("setTimeout=previousTimer", context);
+console.log(
+  "PASS: continuous recovery survives five empty provider replies, keeps the existing model, sends automatic runtime output and completes without a fixed retry ceiling.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;settings.recoveryPolicy="continue";globalThis.stopRetryCalls=0;globalThis.stopRetryTimer=setTimeout;
+ setTimeout=fn=>{Promise.resolve().then(()=>{window.cymalikaEmergencyStop();fn();});return 1;};
+ modelRequest=async()=>{stopRetryCalls++;return {message:{content:""},done_reason:"stop"};};
+ current={id:"stop-retry",mode:"ask",messages:[],display:[],created:Date.now()};$("prompt").value="Without tools, answer.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.stopRetryCalls, 1);
+assert.equal(vm.runInContext("busy", context), false);
+vm.runInContext("setTimeout=stopRetryTimer", context);
+console.log(
+  "PASS: Stop interrupts continuous empty-response recovery before another provider request.",
+);
+
+await new Promise((resolve) => setTimeout(resolve, 0));
+
+// Discussing readiness/validation in a source analysis must not demand execution.
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;access.files=true;access.computerAccess=false;computerSession=null;imageAttachments=[];attachments=[];
+ settings={...defaults,model:"existing-analysis-model",protocol:"native",streaming:false,context:16384,maxTokens:0,rounds:0,recoveryPolicy:"continue"};
+ project={path:"/fixture",name:"fixture"};files=["src/app.py"];
+ globalThis.staticAnalysisRequests=0;
+ native=async action=>action==="readFile"?{path:"src/app.py",content:"def worker(): return 'pending'",hash:"analysis-source"}:{};
+ modelRequest=async request=>{
+   staticAnalysisRequests++;
+   if(staticAnalysisRequests>2)throw Error("Static report was incorrectly retried");
+   if(request.body.model!=="existing-analysis-model")throw Error("Model changed");
+   return staticAnalysisRequests===1?{message:{tool_calls:[{function:{name:"read_file",arguments:{path:"src/app.py"}}}]}}:{message:{content:"Source analysis complete: src/app.py defines worker. Readiness remains unverified; no tests were run."}};
+ };
+ current={id:"static-readiness-report",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Finish a substantive read-only analysis. Explain integration gaps and readiness blockers, test coverage and deployment evidence. Do not edit files, install dependencies, run scans, start workers or connect to production. Distinguish source evidence from things not verified at runtime.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.staticAnalysisRequests, 2);
+assert(
+  api
+    .getCurrent()
+    .display.some(
+      (m) =>
+        m.role === "assistant" &&
+        m.content.includes("Source analysis complete"),
+    ),
+);
+assert(
+  !api
+    .getCurrent()
+    .messages.some(
+      (m) =>
+        m.internal && m.content.includes("requested verification has not run"),
+    ),
+);
+assert(!api.getCurrent().display.some((m) => m.role === "error"));
+
+// A reporting-only turn must accept prose even when text-action compatibility is saved.
+vm.runInContext(
+  `
+ cancelled=false;busy=false;
+ settings.protocol="text";
+ globalThis.reportingRequests=0;
+ modelRequest=async request=>{
+   reportingRequests++;
+   if(reportingRequests>1)throw Error("Final prose was rejected as malformed action JSON");
+   if(request.body.format||request.body.tools)throw Error("Reporting-only turn retained action format");
+   return {message:{content:"Final report: source findings preserved; runtime checks were not run."}};
+ };
+ current={id:"text-mode-final-report",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Without tools, write the final source report from supplied evidence.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.reportingRequests, 1);
+assert(
+  api
+    .getCurrent()
+    .display.some(
+      (m) => m.role === "assistant" && m.content.startsWith("Final report:"),
+    ),
+);
+assert(!api.getCurrent().display.some((m) => m.role === "error"));
+console.log(
+  "PASS: static-analysis readiness discussion completes without invented execution requirements; reporting-only prose does not enter action-format recovery.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;settings.protocol="native";settings.recoveryPolicy="continue";
+ globalThis.shellAnalysisRequests=0;
+ approveCommand=async()=>{taskCommands++;return {exit_code:0,output:"def worker(): return 'pending'"};};
+ modelRequest=async request=>{
+   shellAnalysisRequests++;
+   if(shellAnalysisRequests>2)throw Error("Terminal source evidence was discarded");
+   return shellAnalysisRequests===1?{message:{tool_calls:[{function:{name:"request_command",arguments:{command:"sed -n '1,80p' src/app.py",reason:"Read implementation"}}}]}}:{message:{content:"Shell source analysis complete: src/app.py defines worker; runtime not tested."}};
+ };
+ current={id:"terminal-source-analysis",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Perform a read-only analysis of this project and describe readiness blockers and test coverage. Do not run tests.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.shellAnalysisRequests, 2);
+assert(
+  api
+    .getCurrent()
+    .display.some(
+      (m) =>
+        m.role === "assistant" &&
+        m.content.startsWith("Shell source analysis complete"),
+    ),
+);
+assert(
+  !api
+    .getCurrent()
+    .messages.some(
+      (m) =>
+        m.internal &&
+        /not read any project files|requested verification has not run/.test(
+          m.content,
+        ),
+    ),
+);
+console.log(
+  "PASS: terminal source reads satisfy source-evidence accounting without becoming runtime verification or forcing redundant file reads.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;access.files=true;access.computerAccess=false;
+ settings={...defaults,model:"same-checkpoint-model",protocol:"native",streaming:false,context:4096,maxTokens:0,recoveryPolicy:"continue",rounds:0};
+ files=Array.from({length:7},(_,i)=>"src/part"+i+".py");
+ globalThis.plannedReads=[];globalThis.planningCalls=0;globalThis.mainPlanningCalls=0;
+ native=async(action,args)=>{if(action==="readFile"){plannedReads.push(args.path);return {path:args.path,content:"def part(): pass",hash:args.path};}return {};};
+ modelRequest=async request=>{
+   if(request.body.messages[0].content.startsWith("Return ONLY JSON")){
+     planningCalls++;
+     return {message:{content:JSON.stringify({notes:"Six modules inspected. The seventh remains.",remaining:["seventh module"],ready_to_report:false,next_reads:[{path:"src/part6.py",start_line:1,line_count:30},{path:"../secret.txt"}]})}};
+   }
+   mainPlanningCalls++;
+   if(mainPlanningCalls===1)return {message:{tool_calls:files.slice(0,6).map(path=>({function:{name:"read_file",arguments:{path}}}))}};
+   if(!plannedReads.includes("src/part6.py"))throw Error("Model checkpoint read plan was not executed");
+   return {message:{content:"Complete source report: all seven representative modules inspected; runtime not tested."}};
+ };
+ current={id:"checkpoint-read-plan",mode:"build",messages:[{role:"user",content:"Prior history "+"x".repeat(20000)},{role:"assistant",content:"Earlier answer "+"y".repeat(20000)}],display:[],created:Date.now()};
+ $("prompt").value="Perform a read-only analysis of the project. Inspect representative implementation and test coverage; do not run tests.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.planningCalls, 1);
+assert.equal(context.mainPlanningCalls, 2);
+assert.equal(context.plannedReads.length, 7);
+assert(!context.plannedReads.includes("../secret.txt"));
+assert(
+  api
+    .getCurrent()
+    .messages.some((m) =>
+      m.toolCalls?.some((t) => t.plannedBy === "model_checkpoint"),
+    ),
+);
+assert(
+  api
+    .getCurrent()
+    .display.some(
+      (m) =>
+        m.role === "assistant" &&
+        m.content.startsWith("Complete source report"),
+    ),
+);
+console.log(
+  "PASS: the same model's checkpoint selects real discovered next reads, executes through normal tools, ignores undiscovered paths and completes without operator steering.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;tool=originalToolForDesktopRegression;
+ access.files=true;access.edits=true;access.commands=true;access.computerAccess=true;access.computer=true;access.browser=true;computerSession={enabled:true,home:"/fixture"};
+ settings={...defaults,model:"existing-dsml-fixture",protocol:"auto",streaming:false,context:16384,maxTokens:0,recoveryPolicy:"continue",rounds:0};
+ project={path:"/fixture",name:"fixture"};files=["README.md"];attachments=[];imageAttachments=[];
+ globalThis.dsmlRequests=0;globalThis.dsmlReads=0;
+ native=async(action,args)=>{if(action==="readFile"){dsmlReads++;return {path:args.path,content:"Project implementation: fixture service, persistence and tests.",hash:"fixture-hash"};}return {};};
+ modelRequest=async request=>{
+   dsmlRequests++;
+   if(dsmlRequests===1)return {message:{content:'<｜DSML｜ calls><｜DSML｜ invoke name="read_file">'}};
+   if(dsmlRequests===2)return {message:{content:'<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">README.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'}};
+   return {message:{content:JSON.stringify({action:"finish",message:"Completed source analysis report: fixture service, persistence and tests are documented in README.md. Runtime was not tested."})}};
+ };
+ current={id:"dsml-recovery-report",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Read the project documentation and explain its structure. Read-only analysis, no runtime checks.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.dsmlRequests, 3);
+assert.equal(context.dsmlReads, 1);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) =>
+      m.content.startsWith("Completed source analysis report:"),
+    ),
+);
+assert(
+  !api
+    .getCurrent()
+    .display.some(
+      (m) => m.role === "assistant" && m.content.includes("<｜DSML｜"),
+    ),
+);
+assert.equal(
+  api.getCurrent().messages.filter((m) => m.role === "user" && !m.internal)
+    .length,
+  1,
+);
+console.log(
+  "PASS: real agent loop repairs truncated DSML, executes the corrected read exactly once, and finishes its report without operator input or leaking tool markup as a final answer.",
+);
+
+// Persist a selected folder/chat, destroy renderer state, and restore via the real app paths.
+vm.runInContext(
+  `
+ busy=false;cancelled=false;approval=null;access.computerAccess=false;computerSession=null;
+ project={path:"/remember-a",name:"A"};projects=[project,{path:"/remember-b",name:"B"}];files=["README.md"];
+ chats=[{id:"history-a",project:"/remember-a",title:"Architecture A",mode:"build",created:10,updated:30,messages:[{role:"user",content:"Analyse A"},{role:"assistant",content:"Verified source findings A: service layer calls the queue and persistence. Runtime remains untested."}],display:[{role:"user",content:"Analyse A",time:10},{role:"assistant",content:"Verified source findings A: service layer calls the queue and persistence. Runtime remains untested.",time:30}]},{id:"history-b",project:"/remember-b",title:"Architecture B",mode:"ask",created:20,messages:[{role:"user",content:"Explain B"}],display:[{role:"user",content:"Explain B",time:20}]}];
+ current=chats[0];projectChats={"/remember-a":"history-a","/remember-b":"history-b"};
+ globalThis.savedHistory=JSON.parse(JSON.stringify(persisted()));globalThis.restoreToolRuns=[];
+ native=async(name,args)=>{restoreToolRuns.push(name);if(name==="openProject")return {path:args.path,name:args.path.endsWith("a")?"A":"B",files:["README.md"]};if(name==="revisions")return [];return {};};
+ project=null;current=null;projectChats={};chats=JSON.parse(JSON.stringify(savedHistory.chats));projects=savedHistory.projects;
+`,
+  context,
+);
+await vm.runInContext("resumeSavedSession(savedHistory)", context);
+assert.equal(api.getCurrent().id, "history-a");
+assert.equal(
+  api.getCurrent().messages[1].content,
+  context.savedHistory.chats[0].messages[1].content,
+);
+assert(
+  !context.restoreToolRuns.some((n) =>
+    ["readFile", "executeCommand", "applyWrite"].includes(n),
+  ),
+);
+await vm.runInContext(
+  'activateProject({path:"/remember-b",name:"B",files:[]})',
+  context,
+);
+assert.equal(api.getCurrent().id, "history-b");
+await vm.runInContext(
+  'activateProject({path:"/remember-a",name:"A",files:[]})',
+  context,
+);
+assert.equal(api.getCurrent().id, "history-a");
+vm.runInContext("newChat()", context);
+assert.notEqual(api.getCurrent().id, "history-a");
+assert.match(api.extraSystem(), /Verified source findings A/);
+assert(!api.extraSystem().includes("Explain B"));
+const remembered = await api.tool(
+  {
+    name: "project_history",
+    args: { operation: "read", chat_id: "history-a" },
+  },
+  "ask",
+);
+assert.equal(remembered.messages.length, 2);
+await assert.rejects(
+  api.tool(
+    {
+      name: "project_history",
+      args: { operation: "read", chat_id: "history-b" },
+    },
+    "ask",
+  ),
+  /this project's/,
+);
+vm.runInContext(
+  `current.messages=[{role:"assistant",content:"",toolCalls:[{id:"pending-before-quit",name:"request_command",args:{command:"never execute this"}}]}];resumeConversation(current);resumeConversation(current);`,
+  context,
+);
+assert.equal(
+  api.getCurrent().messages.filter((m) => m.callId === "pending-before-quit")
+    .length,
+  1,
+);
+assert.match(api.getCurrent().messages.at(-1).content, /interrupted/);
+assert(!context.restoreToolRuns.includes("executeCommand"));
+console.log(
+  "PASS: serialized app restart restores folder and exact chat; each folder resumes its own chat, new chats recall prior findings, cross-project retrieval is denied, and pending actions are never replayed.",
+);
+
+vm.runInContext(
+  `
+ busy=false;cancelled=false;approval=null;tool=originalToolForDesktopRegression;
+ access.files=true;access.computerAccess=false;computerSession=null;
+ settings={...defaults,model:"existing-recall-fixture",protocol:"native",streaming:false,context:16384,recoveryPolicy:"continue",rounds:0};
+ project={path:"/remember-a",name:"A"};files=["README.md"];attachments=[];imageAttachments=[];
+ current={id:"restored-recall",project:project.path,mode:"build",messages:[{role:"user",content:"Tell me about the project"},{role:"assistant",content:"Earlier source findings: queue and persistence layers are present; deployment was not verified."}],display:[],created:Date.now()};
+ globalThis.recallRequestCount=0;globalThis.recallNativeCalls=[];
+ native=async(name,args)=>{recallNativeCalls.push(name);if(["readFile","listFiles","search","executeCommand"].includes(name))throw Error("Recall question unexpectedly required new project inspection");return {};};
+ modelRequest=async request=>{recallRequestCount++;if(recallRequestCount>1)throw Error("Recall answer incorrectly forced into fresh-file evidence recovery");return {message:{content:"From our previous conversation, I remember the project's queue and persistence layers. Deployment was not verified. This is saved historical knowledge, not a new file analysis."}};};
+ $("prompt").value="What do you remember about this project from our previous conversation? Use saved history; this is a memory recall question, not a request to analyse the folder again.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.recallRequestCount, 1);
+assert(
+  !context.recallNativeCalls.some((n) =>
+    ["readFile", "listFiles", "search", "executeCommand"].includes(n),
+  ),
+);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) =>
+      m.content.startsWith("From our previous conversation"),
+    ),
+);
+assert(
+  !api
+    .getCurrent()
+    .messages.some(
+      (m) =>
+        m.internal && m.content.includes("You have not read any project files"),
+    ),
+);
+console.log(
+  "PASS: real restored-chat recall finishes from historical knowledge without fresh file reads, commands or forced evidence recovery.",
+);
+
+// Saved server connections route through the real review/full-access path.
+vm.runInContext(
+  `current.mode='build';computerSession={enabled:true};desk.remoteConnections=[connectionProfile({id:'vps-fixture',name:'Fixture VPS',host:'fixture.invalid',identityFile:'/private/key-path',directory:'/srv/fixture'})];access.commands=true;access.computerAccess=true;reviewAction=actualReviewForTest;cancelled=false;approval=null;`,
+  context,
+);
+const remoteCalls = [];
+api.setNative(async (action, args) => {
+  remoteCalls.push({ action, args });
+  return { exit_code: 0, output: "/srv/fixture\n" };
+});
+const remoteList = await api.tool(
+  { name: "remote_connections", args: {} },
+  "ask",
+);
+assert.equal(remoteList[0].id, "vps-fixture");
+assert.equal(JSON.stringify(remoteList).includes("/private/key-path"), false);
+assert(api.allTools("build").some((t) => t.name === "remote_command"));
+assert(!api.allTools("plan").some((t) => t.name === "remote_command"));
+const remoteResult = await api.tool(
+  {
+    name: "remote_command",
+    args: { connection: "vps-fixture", command: "pwd" },
+  },
+  "build",
+);
+assert.equal(remoteResult.exit_code, 0);
+assert.equal(remoteCalls.length, 1);
+assert.equal(remoteCalls[0].action, "remoteCommand");
+assert.equal(remoteCalls[0].args.connection.host, "fixture.invalid");
+assert.equal(
+  vm.runInContext("approval", context),
+  null,
+  "Full access must not create an approval card",
+);
+await assert.rejects(
+  api.tool(
+    {
+      name: "remote_command",
+      args: { connection: "vps-fixture", command: "pwd" },
+    },
+    "ask",
+  ),
+  /Build/,
+);
+vm.runInContext("desk.remoteConnections[0].enabled=false", context);
+assert(!api.allTools("build").some((t) => t.name === "remote_command"));
+await assert.rejects(
+  api.tool(
+    {
+      name: "remote_command",
+      args: { connection: "vps-fixture", command: "pwd" },
+    },
+    "build",
+  ),
+  /disabled/,
+);
+assert.equal(remoteCalls.length, 1);
+console.log(
+  "PASS: saved VPS profiles, private-key path omission, mode gates, direct Full access execution and disabled-connection rejection.",
+);
+
+// GitHub MCP uses native auth and keeps repository arguments outside model control.
+vm.runInContext(
+  `project={path:'/fixture',name:'fixture'};current.mode='build';computerSession={enabled:true};access.computerAccess=true;access.extensions=true;cancelled=false;reviewAction=actualReviewForTest;desk.servers=[{id:'github-fixture',name:'GitHub fixture',authentication:'github-cli',endpoint:'https://api.githubcopilot.com/mcp/',version:'2025-11-25',repository:'Chosenbrain-BBH/chosenbbh',project:'/fixture'}];`,
+  context,
+);
+const githubCalls = [];
+api.setNative(async (action, a) => {
+  assert.equal(action, "githubMCP");
+  assert.equal(a.repository, "Chosenbrain-BBH/chosenbbh");
+  assert.equal(a.request.headers.Authorization, undefined);
+  githubCalls.push(a);
+  const b = a.request.body;
+  if (b.method === "initialize")
+    return {
+      data: { id: b.id, result: { protocolVersion: "2025-11-25" } },
+      headers: {},
+    };
+  if (b.method === "notifications/initialized")
+    return { data: {}, headers: {} };
+  if (b.method === "tools/list")
+    return {
+      data: {
+        id: b.id,
+        result: {
+          tools: [
+            {
+              name: "list_branches",
+              annotations: { readOnlyHint: true },
+              description: "List repo branches",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  owner: { type: "string" },
+                  repo: { type: "string" },
+                  perPage: { type: "integer" },
+                },
+                required: ["owner", "repo"],
+              },
+            },
+            {
+              name: "get_me",
+              description: "Current GitHub user",
+              inputSchema: { type: "object", properties: {} },
+            },
+          ],
+        },
+      },
+      headers: {},
+    };
+  if (b.method === "tools/call")
+    return {
+      data: { id: b.id, result: { content: [{ type: "text", text: "[]" }] } },
+      headers: {},
+    };
+  assert.fail("Unexpected MCP method");
+});
+await vm.runInContext("discoverExtension(desk.servers[0])", context);
+assert.equal(api.getDesk().servers[0].toolCount, 1);
+const githubTool = api
+  .allTools("build")
+  .find((t) => t.description.includes("List repo branches"));
+assert(githubTool);
+assert.equal(githubTool.parameters.properties.owner, undefined);
+assert.equal(githubTool.parameters.properties.repo, undefined);
+const githubResult = await api.tool(
+  { name: githubTool.name, args: { perPage: 5 } },
+  "build",
+);
+assert.equal(githubResult.content[0].text, "[]");
+const call = githubCalls.at(-1).request.body;
+assert.equal(call.params.arguments.owner, "Chosenbrain-BBH");
+assert.equal(call.params.arguments.repo, "chosenbbh");
+assert.equal(call.params.arguments.perPage, 5);
+vm.runInContext("project={path:'/other',name:'Other'}", context);
+assert(!api.allTools("build").some((t) => t.name === githubTool.name));
+await assert.rejects(
+  api.tool({ name: githubTool.name, args: {} }, "build"),
+  /current project/,
+);
+console.log(
+  "PASS: real GitHub MCP discovery, native-only auth routing, repository injection, safe model schemas and cross-project revocation.",
+);
+
+// A genuine remote tool action must satisfy action tracking, so its final answer
+// is accepted instead of being sent back to repeat the already completed checks.
+vm.runInContext(
+  `
+  cancelled=false;busy=false;imageAttachments=[];attachments=[];approval=null;
+  project={path:'/fixture',name:'fixture'}; files=[];
+  settings={...defaults,model:'existing-model',streaming:false,rounds:8,context:32768};
+  access.files=true;access.commands=true;access.extensions=true;access.computerAccess=true;
+  computerSession={enabled:true};tool=api.coreTool;reviewAction=async(title,args,fn)=>fn();
+  desk.remoteConnections=[{id:'test-vps',name:'Hostinger',host:'vps',directory:'/opt',enabled:true}];
+  current={id:'both-integrations-regression',mode:'build',messages:[],display:[],created:Date.now()};
+  globalThis.connectionRequests=0;globalThis.connectionExecutions=[];
+  native=async(action,a)=>{
+    connectionExecutions.push(action);
+    if(action==='githubMCP')return {data:{id:a.request.body.id,result:{content:[{type:'text',text:'[]'}]}}};
+    if(action==='remoteCommand')return {exit_code:0,output:'srv1622346\\n/opt\\nOLD_DEPLOYMENT_ABSENT'};
+    return {};
+  };
+  const fixtureBranchTool=extensionTools.find(t=>extensionMap.get(t.name)?.tool.name==='list_branches');
+  modelRequest=async request=>{
+    connectionRequests++;
+    if(connectionRequests===1 || connectionRequests===2)return {message:{tool_calls:[{function:{name:fixtureBranchTool.name,arguments:{perPage:100}}}]}};
+    if(connectionRequests===3)return {message:{tool_calls:[{function:{name:'remote_command',arguments:{connection:'test-vps',command:'hostname'}}}]}};
+    if(connectionRequests>4)throw Error('Completed checks were incorrectly restarted');
+    return {message:{content:'GitHub returned an empty branch list. Hostinger returned srv1622346 with exit code 0. Both connections work; nothing was changed.'}};
+  };
+  $('prompt').value='Perform a fresh read-only connection test of BOTH integrations, then finish with a brief report. Use the connected GitHub MCP list_branches tool for Chosenbrain-BBH/chosenbbh. Use remote_connections to find ChosenBBH Hostinger VPS, then remote_command to run hostname. Its current working folder is /opt. Report actual results for GitHub and SSH separately. Do not deploy or change files.';
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.connectionRequests, 4);
+assert.equal(
+  context.connectionExecutions.filter((x) => x === "githubMCP").length,
+  1,
+);
+assert.equal(
+  context.connectionExecutions.filter((x) => x === "remoteCommand").length,
+  1,
+);
+assert(
+  api.getCurrent().display.some((m) => /Both connections work/.test(m.content)),
+);
+assert(
+  !api
+    .getCurrent()
+    .messages.some((m) =>
+      /No requested action has been performed/.test(m.content),
+    ),
+);
+console.log(
+  "PASS: real send loop reuses duplicate GitHub read, executes SSH once, and accepts final connection report without restarting checks.",
 );

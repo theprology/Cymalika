@@ -2,11 +2,6 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
 const { Workspace } = require("./core.cjs");
-const protectedPart = (part) =>
-  part.startsWith(".") ||
-  /^(library|appdata|keychains?|login data|cookies|credentials|id_rsa|id_ed25519|wallet\.dat)$/i.test(
-    part,
-  );
 class PersonalFiles {
   constructor(storage, home = os.homedir()) {
     this.home = path.resolve(home);
@@ -19,6 +14,7 @@ class PersonalFiles {
         await this.workspace.init();
         await this.workspace.select(this.home);
         this.home = this.workspace.root;
+        this.workspace.fullComputer = true;
       })();
     await this.ready;
   }
@@ -26,16 +22,6 @@ class PersonalFiles {
     if (typeof value !== "string") throw Error("Use a file path.");
     if (value === "~") value = "";
     if (value.startsWith("~/")) value = value.slice(2);
-    if (path.isAbsolute(value)) {
-      const absolute = path.resolve(value);
-      if (absolute !== this.home && !absolute.startsWith(this.home + path.sep))
-        throw Error("Computer file tools stay inside your user folder.");
-      value = path.relative(this.home, absolute).split(path.sep).join("/");
-    }
-    if (value.split(/[\\/]/).some((part) => protectedPart(part)))
-      throw Error(
-        "Hidden folders and credential stores are not available to the model.",
-      );
     return value;
   }
   async directory(value = "") {
@@ -53,10 +39,6 @@ class PersonalFiles {
     const relative = this.relative(value);
     if (operation === "read") {
       const result = await this.workspace.read(relative);
-      if (result.content.length > 45000)
-        throw Error(
-          "File exceeds the 45,000-character read limit. Use a reviewed command to inspect a relevant section instead of replacing unread content.",
-        );
       return result;
     }
     if (operation !== "list") throw Error("Use list or read.");
@@ -64,11 +46,7 @@ class PersonalFiles {
     const entries = [];
     const children = await fs.readdir(folder, { withFileTypes: true });
     for (const child of children.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (protectedPart(child.name) || child.isSymbolicLink()) continue;
-      const item = path
-        .relative(this.home, path.join(folder, child.name))
-        .split(path.sep)
-        .join("/");
+      const item = path.join(folder, child.name);
       try {
         await this.workspace.resolve(item);
       } catch {
@@ -79,13 +57,12 @@ class PersonalFiles {
         name: child.name,
         kind: child.isDirectory() ? "folder" : "file",
       });
-      if (entries.length === 150) break;
     }
     return {
       home: this.home,
       path: folder,
       entries,
-      truncated: entries.length >= 150 && children.length > 150,
+      truncated: false,
     };
   }
   async prepare(args) {

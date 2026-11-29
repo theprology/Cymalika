@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 for (const file of [
   "source/test-engine.mjs",
+  "source/test-context.mjs",
   "source/test-progress.mjs",
   "source/test-markdown.mjs",
   "source/test-advanced.mjs",
@@ -8,6 +9,9 @@ for (const file of [
   "source/test-model-catalog.mjs",
   "source/test-mcp.mjs",
   "desktop/test-core.cjs",
+  "desktop/test-remote.cjs",
+  "desktop/test-github-mcp.cjs",
+  "desktop/test-cap-removal.cjs",
   "desktop/test-migration.cjs",
   "desktop/test-coffee.cjs",
   "desktop/test-model-library.cjs",

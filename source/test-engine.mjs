@@ -8,6 +8,7 @@ import {
   trimHistory,
   parseJSON,
   toolsFor,
+  isProjectRecallTask,
 } from "./web/engine.mjs";
 const s = {
   provider: "ollama",
@@ -111,7 +112,7 @@ assert.equal(toolsFor("plan").length, 3);
 assert.equal(toolsFor("build").length, 5);
 assert(
   systemPrompt("build", "/project", ["app.py"], true, TOOLS).includes(
-    "Never weaken tests",
+    "Never fabricate successful execution",
   ),
 );
 const long = [
@@ -430,4 +431,95 @@ assert.throws(
 );
 console.log(
   "PASS: action decoding accepts explicit function envelopes, rejects non-object arguments, and classifies malformed native/text calls for safe recovery.",
+);
+
+assert.equal(
+  desktopTaskProgress(
+    "No more tool calls. Write the final report here using saved notes.",
+    "build",
+    true,
+  ).active,
+  false,
+);
+
+const dsml =
+  '<｜DSML｜ calls>\n<｜DSML｜ invoke name="read_file">\n<｜DSML｜ parameter name="path" string="true">chosenbbh/scanner_jobs.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name="start_line" string="false">1</｜DSML｜ parameter>\n<｜DSML｜ parameter name="line_count" string="false">400</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="request_command"><｜DSML｜ parameter name="command" string="true">printf fixture</｜DSML｜ parameter></｜DSML｜ invoke>\n</｜DSML｜ calls>';
+for (const provider of ["openai", "ollama", "anthropic"]) {
+  const data =
+    provider === "ollama"
+      ? { message: { content: dsml } }
+      : provider === "anthropic"
+        ? { content: [{ type: "text", text: dsml }] }
+        : { choices: [{ message: { content: dsml } }] };
+  for (const textMode of [false, true]) {
+    const parsed = responseFrom(provider, data, textMode);
+    assert.equal(parsed.content, "");
+    assert.equal(parsed.toolCalls.length, 2);
+    assert.deepEqual(parsed.toolCalls[0].args, {
+      path: "chosenbbh/scanner_jobs.py",
+      start_line: 1,
+      line_count: 400,
+    });
+    assert.equal(parsed.toolCalls[1].args.command, "printf fixture");
+    assert.notEqual(parsed.toolCalls[0].id, parsed.toolCalls[1].id);
+  }
+}
+for (const malformed of [
+  dsml.slice(0, -22),
+  dsml.replace(">400<", ">NaN<"),
+  dsml.replace('name="start_line"', 'name="path"'),
+  dsml.replace('name="path"', 'name="__proto__"'),
+])
+  assert.throws(
+    () =>
+      responseFrom("openai", {
+        choices: [{ message: { content: malformed } }],
+      }),
+    (e) => e.code === "MODEL_ACTION_FORMAT",
+  );
+for (const prose of ["Example only: " + dsml, "```xml\n" + dsml + "\n```"])
+  assert.equal(
+    responseFrom("openai", { choices: [{ message: { content: prose } }] })
+      .toolCalls.length,
+    0,
+  );
+const nativeWins = responseFrom("openai", {
+  choices: [
+    {
+      message: {
+        content: dsml,
+        tool_calls: [
+          {
+            id: "real",
+            function: { name: "read_file", arguments: '{"path":"actual.py"}' },
+          },
+        ],
+      },
+    },
+  ],
+});
+assert.equal(nativeWins.toolCalls.length, 1);
+assert.equal(nativeWins.toolCalls[0].args.path, "actual.py");
+console.log(
+  "PASS: complete DSML batches become typed tool calls in native/text modes; malformed batches recover atomically, quoted examples do not execute, native calls never duplicate.",
+);
+
+assert(
+  isProjectRecallTask(
+    "What do you remember about ChosenBBH? Use saved conversation and project history; this is not a request to analyse the folder again.",
+  ),
+);
+assert(
+  isProjectRecallTask(
+    "Recall our previous conversation. Do not read the files again.",
+  ),
+);
+assert(
+  !isProjectRecallTask(
+    "Recall our previous conversation and verify the current implementation.",
+  ),
+);
+assert(!isProjectRecallTask("Analyse the project and run its checks."));
+console.log(
+  "PASS: recall-only intent respects negated analysis requests while keeping explicitly requested fresh checks.",
 );

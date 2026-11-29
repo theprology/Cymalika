@@ -25,16 +25,17 @@
         <div class="sidebar-controls">
           <label class="computer-access-toggle" for="computerAccessSwitch">
             <span
-              ><strong>Computer access</strong
+              ><strong>Full access</strong
               ><small id="computerAccessLabel"
-                >Off · This session only</small
+                >Off · Edits &amp; commands ask first</small
               ></span
             >
             <input
               id="computerAccessSwitch"
               type="checkbox"
               role="switch"
-              aria-label="Computer access"
+              aria-label="Full access"
+              title="For this session, let the model edit files, run commands and use apps without approving each action, including sensitive actions. Turn off to stop and restore review."
             />
           </label>
           <section
@@ -161,6 +162,9 @@
         <div class="sidebar-bottom">
           <button id="computerButton" class="settings-link">
             Access details
+          </button>
+          <button id="connectionsButton" class="settings-link">
+            VPS &amp; connections
           </button>
           <button id="workbenchButton" class="button wide">More tools</button
           ><button id="activeGoalButton" class="settings-link">
@@ -502,12 +506,14 @@ Commands run in the selected project after your approval. Output appears here.</
                 placeholder="http://localhost:11434" /></label
             ><label
               >API key
-              <span class="muted">optional for local Ollama · session only</span
+              <span class="muted"
+                >optional for local Ollama · saved in macOS Keychain on
+                Mac</span
               ><input
                 id="apiKey"
                 type="password"
                 autocomplete="off"
-                placeholder="Never saved to disk" /></label
+                placeholder="Enter API key; clear and save to forget it" /></label
             ><label
               >Model ID<input
                 id="modelId"
@@ -529,18 +535,16 @@ Commands run in the selected project after your approval. Output appears here.</
             >
             <div class="field-row">
               <label
-                >Context budget<select id="context">
-                  <option>8192</option>
-                  <option>16384</option>
-                  <option>32768</option>
-                  <option>65536</option>
-                </select></label
+                >Model context (tokens)<input
+                  id="context"
+                  type="number"
+                  min="1024"
+                  step="1024" /></label
               ><label
-                >Response token limit<input
+                >Response tokens (0 = runtime automatic)<input
                   id="maxTokens"
                   type="number"
-                  min="256"
-                  max="16384"
+                  min="0"
                   step="256"
               /></label>
             </div>
@@ -553,13 +557,41 @@ Commands run in the selected project after your approval. Output appears here.</
                   max="2"
                   step="0.1" /></label
               ><label
-                >Maximum tool rounds<input
+                >Tool rounds (0 = until finished)<input
                   id="rounds"
                   type="number"
-                  min="1"
-                  max="30"
+                  min="0"
+                  step="1"
               /></label>
             </div>
+            <label
+              >Model request timeout in seconds (0 = until finished or
+              Stop)<input id="requestTimeout" type="number" min="0" step="1"
+            /></label>
+            <label
+              >Recovery<select id="recoveryPolicy">
+                <option value="continue">
+                  Continue with the same model until finished or Stop
+                </option>
+                <option value="pause">Pause after repeated failures</option>
+              </select></label
+            >
+            <label
+              >Agent behavior prompt<textarea
+                id="agentPrompt"
+                rows="7"
+                spellcheck="false"
+              ></textarea>
+            </label>
+            <details>
+              <summary>Last system prompt sent in this chat</summary>
+              <textarea id="effectivePrompt" rows="10" readonly></textarea>
+            </details>
+            <p class="muted">
+              No app topic blacklist. You can edit behavior instructions; the
+              model/provider still controls its responses. Tool protocols,
+              native permissions, rejected actions and Stop remain enforced.
+            </p>
             <label
               >Keep Ollama models loaded<select id="keepAlive">
                 <option value="5m">5 minutes after use</option>
@@ -584,9 +616,11 @@ Commands run in the selected project after your approval. Output appears here.</
               ></textarea>
             </label>
             <div class="notice">
-              File edits and terminal commands always require approval. Files
-              outside the project, symlink escapes, and common credential files
-              are blocked.
+              Full access runs available actions, including sensitive actions,
+              without individual review. Without it, review is required. Full
+              access permits OS-accessible file paths, including private
+              configuration. OS permissions, Stop and fresh UI references still
+              apply.
             </div>
           </section>
           <section data-settings-panel="appearance" class="hidden">
@@ -594,7 +628,6 @@ Commands run in the selected project after your approval. Output appears here.</
             <label
               >Your assistant’s name<input
                 id="assistantName"
-                maxlength="48"
                 placeholder="CyMalika"
             /></label>
             <p class="muted">
@@ -627,7 +660,8 @@ Commands run in the selected project after your approval. Output appears here.</
           </section>
           <div class="modal-footer">
             <span class="muted"
-              >Saved on this device. API keys stay in memory.</span
+              >Saved on this device. Mac API keys use Keychain; other platforms
+              keep keys in memory.</span
             ><button type="submit" class="button primary">Save settings</button>
           </div>
         </form>

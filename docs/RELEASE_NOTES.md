@@ -1,4 +1,143 @@
+## 0.6.30
+
+This release brings the current Mac, Windows and Linux source together with the accumulated updates since 0.6.3.
+
+- Saved VPS/SSH connections let the selected model inspect remote servers and run commands with your existing OpenSSH setup.
+- Connect GitHub to a local project through the official GitHub MCP server using the GitHub CLI login on your computer. The native layer keeps credentials out of model requests.
+- Project chats and history persist across restarts; reopening a project resumes its previous conversation.
+- Full access runs authorized file edits, commands and available app/browser/extension actions without per-action review. Review mode and Stop remain available; OS permissions still apply.
+- Model discovery shows formats, runtime requirements and hardware guidance. Existing model/provider settings are preserved; no model is bundled or downloaded automatically.
+- Connection checks now count SSH/MCP actions correctly, retain successful empty results, reuse repeated read-only observations and accept a finished report without forcing unrelated source inspection.
+- Compact tool discovery names the MCP tools and reserves room for results. Recovery and model checkpoints follow the original task instead of always restarting source analysis.
+- Shared regression coverage includes the real agent loop: one GitHub read, duplicate-read reuse, one SSH command and an accepted final report. A live Mac check with an existing model completed both integrations and the report without follow-up steering.
+
+## 0.6.29
+
+- SSH commands and MCP tool calls now count as performed actions, so completed connection reports are accepted instead of triggering another verification cycle.
+- Reuse successful read-only MCP observations within the current task, including empty results and schema-default-equivalent arguments. Failed calls remain retryable; writes and rejected actions are not replayed.
+- Preserve connection results in the compact progress ledger and use task-specific recovery guidance. Model checkpoints can finish runtime checks without inventing source-analysis work.
+- Show MCP tool names in the compact discovery catalog and reserve space for tool results when selecting schemas.
+
+## 0.6.26
+
+- Recall-only questions no longer trigger the fresh-file evidence gate. Negated requests such as “not a request to analyse the folder again” remain recall-only; explicitly requested current checks still require fresh evidence.
+- Regression coverage verifies that a restored conversation can answer from history without file reads or commands.
+
+## 0.6.25
+
+- Reopening a project resumes its last conversation instead of always creating a blank chat. App startup restores the last project and selected chat; existing saved chats migrate automatically.
+- New chats receive historical project findings and can retrieve saved conversations through project_history. Folder histories stay separate and survive app restarts and model switches.
+- Historical findings are distinguished from current source/runtime verification. Interrupted actions are recorded, never replayed automatically. Full access remains session-only.
+- Project history & memory shows saved-conversation counts alongside optional user-written notes.
+
+## 0.6.24
+
+- Recognizes complete DeepSeek DSML tool-call batches through the normal offered-tool, access and execution pipeline, in native and text compatibility modes.
+- Truncated or malformed DSML requests enter format recovery instead of being accepted as a finished report. Native calls remain authoritative to prevent duplicate actions; quoted examples remain ordinary text.
+- Regression coverage follows malformed response, repaired read and completed report through the actual agent loop.
+
+## 0.6.23
+
+- Trusted Full access runs every reviewed action under the session grant, including actions carrying a confirmation question and connected extension actions.
+- Removes native project/home path boundaries and credential/Git filename exclusions in Full access; supports absolute paths and external symlink targets.
+- Allows ordinary secure-field actions in Full access while preserving optional private password entry.
+- Review mode, Stop, checkpoints, fresh UI references and operating-system authentication remain available.
+
+# 0.6.22
+
+- Full access removes default dependency/build and ordinary hidden-file discovery filters and permits project configuration files. Explicit user exclusions remain effective.
+- Full access can read/edit internal project symlinks; resolved targets still stay inside the project and protected credential/Git paths remain unavailable.
+- Computer file browsing includes ordinary hidden folders and removes the 150-entry listing ceiling on Mac, Windows and Linux.
+
+# 0.6.21
+
+- Preserve a balanced completed/unread path ledger at the front of compact context. Group source candidates by directory rather than treating each test file as its own directory.
+- The same model can request concrete next source reads in its checkpoint. Valid discovered paths run through normal read tools and permission checks; the model then continues from actual results.
+- Checkpoints use the configured automatic response budget instead of a separate output ceiling.
+
+# 0.6.20
+
+- Track successful terminal source reads as partial inspection evidence, separate from revision hashes and runtime checks.
+- Coach repeated shell reads and inventories without withdrawing authorized tools.
+- A model checkpoint can finish representative analysis from terminal evidence; reading test source does not count as running it.
+
+# 0.6.19
+
+- Static analysis can discuss readiness, validation and test coverage without being forced to run tests or mutate files. Explicit requests to run checks still require real fresh results.
+- Verification coaching preserves a working tool protocol. Reporting-only turns accept final prose without requiring a tool-action envelope.
+
 # CyMalika release notes
+
+## 0.6.18
+
+- Removes fixed project/user-file size rejection, project discovery depth/count limits, search-result ceilings, command length/duration/output ceilings, inference response byte ceilings and count-based chat eviction.
+- Defaults inference responses to runtime/provider automatic budgeting and recovery to continuing with the same model until completion or Stop. Adds a configurable inference timeout and visible empty-response diagnostics.
+- Makes the behavioral prompt editable and the last effective system prompt inspectable. No app topic blacklist is added. Mode/tool/permission contracts remain enforced independently.
+- Removes the managed loaded-model upper bound and attachment import size ceilings. Existing model, provider and credential storage are preserved; no model download is performed.
+- See [Budgets and prompts](LIMITS_AND_PROMPTS.md) for exact scope, automatic paging and remaining platform/permission boundaries.
+
+## 0.6.17
+
+- Explicit answer-only/no-tools requests do not trigger the computer-task completion checker. A chat report can finish without being mistaken for a request to browse or save a file.
+
+## 0.6.16
+
+- Stores cut-off report sections in model history as well as the visible chat and pins the actual report ending for continuation across compaction. Empty continuations retry with the same model while retaining the report.
+- Final turns without tool schemas can use the configured reply size up to the remaining context budget rather than the tool-turn fraction.
+
+## 0.6.15
+
+- Each working-note checkpoint includes all tool results since the previous checkpoint, including large batches, so early results in a batch are not silently skipped. Evidence excerpts share the available request budget.
+
+## 0.6.14
+
+- Accepts an extra explicit `args` envelope for built-in command calls, while retaining native command validation and authorization. Custom tools keep their original argument shape.
+- Malformed working-note responses preserve prior notes and cannot mark analysis complete.
+
+## 0.6.13
+
+- Working notes prioritize coverage and remaining steps in a compact structured response. For representative read-only analysis, the same model can mark its inspection complete and transition to the final report; this does not establish runtime readiness or execute any action.
+
+## 0.6.12
+
+- When history compaction begins, the same selected model periodically creates working notes from actual tool evidence. Findings and unfinished steps remain pinned across later requests; notes are labeled as fallible summaries, with full evidence retained in the saved chat. No second model is used.
+
+## 0.6.11
+
+- Seeds analysis recovery from the entire actual project index and ranks less-inspected directories first. Candidate paths remain hints, never fabricated evidence or automatic reads.
+
+## 0.6.10
+
+- Analysis recovery carries real discovered unread paths across context compaction and temporarily focuses on source reading. Varied inventory commands no longer reset an explicit read-only analysis loop.
+
+## 0.6.9
+
+- Removes the arbitrary 8 MB combined chat save ceiling on Mac and Electron.
+- Keeps only the latest internal recovery reminder in model requests; the full transcript remains saved. Recovery reminders no longer duplicate the entire evidence ledger.
+
+## 0.6.8
+
+- Recovery keeps reading tools available for analysis and guides the model toward unread source instead of forcing a partial answer. New source evidence clears the recovery streak.
+- Pins the original user task across context compaction and puts analysis recovery guidance before the compact evidence ledger.
+- Continues native responses cut off by provider output limits with the same model.
+
+## 0.6.7
+
+- Automatically fits built-in guidance, tool schemas and history to the configured model window. Full access no longer requires sending every expanded tool definition on every turn.
+- Large catalogs use a tool selector that exposes any currently permitted tool on demand without expanding permissions. Full chat and tool evidence remain saved; only request copies are compacted.
+- Task rounds default to zero (until completion or Stop); removes the old 30-round settings ceiling and 16K response-field ceiling. Existing saved connections migrate to unlimited rounds once. Context accepts the model’s configured size without a preset-only ceiling.
+- Provider context-length errors retry the same task with progressively smaller requests. Model memory, API/runtime capabilities, native access rules and protected OS authentication remain real constraints.
+
+## 0.6.6
+
+- Full access command authorization no longer falls back to review because the model included confirmation text. Both project and user-folder commands use the session grant.
+- Full access can be enabled during an active Build task and continues its pending command/edit instead of leaving a checked switch with no grant. Enabling access preserves prepared native operations; disabling still cancels them.
+
+## 0.6.5
+
+- The sidebar Computer access control is now labeled Full access. Its session grant also authorizes routine project/user-file edits, commands and app/browser navigation without individual approval cards.
+- Changes, checkpoints, undo controls and command output remain visible. Turning Full access off stops the current task and restores ordinary review; grants are not persisted across relaunch.
+- Ask/Plan restrictions, stale-write hashes, native tool boundaries and explicit sensitive-action confirmations remain in place. Protected OS authentication remains a direct-user step.
 
 ## 0.6.4
 
@@ -151,3 +290,7 @@ Computer tools now extend beyond the native Mac app.
 ## Desktop limits
 
 Normal operating-system permissions apply. Windows protected/elevated windows and secure desktops are not bypassed. Linux X11 supports pointer/key/capture tools; Wayland currently supports exposed accessibility operations, with compositor-mediated pointer and capture sessions still outstanding. Choose allowed apps and review actions in CyMalika. No model weights are included or downloaded.
+
+## 0.6.27 — Saved server connections
+
+Added VPS/SSH profiles, connection tests, enable/disable controls and model tools for remote shell commands. Existing SSH aliases, agents and private-key paths are supported on macOS, Windows and Linux with OpenSSH installed. Full access executes remote commands directly; normal review includes the server and command. Host keys remain strictly checked. Model settings and existing chats are preserved. Password-only and interactive MFA SSH sessions are not supported.

@@ -183,10 +183,10 @@ final class ModelLibrary {
     if server?.isRunning == true { return ["endpoint": "http://127.0.0.1:11435"] }
     guard (try? json("http://127.0.0.1:11435/api/version", timeout: 1)) == nil else { throw Failure("Port 11435 is used by another engine. Connect to it instead.") }
     guard let binary = binary() else { throw Failure("Install the local engine first.") }
-    let max = args["maxLoaded"] as? Int ?? 3
-    guard (1...64).contains(max) else { throw Failure("Choose between 1 and 64 loaded models.") }
+    let max = args["maxLoaded"] as? Int ?? 0
+    guard max >= 0 else { throw Failure("Loaded model preference must be zero (runtime configuration) or a positive integer.") }
     let p = Process(); p.executableURL = binary; p.arguments = ["serve"]
-    var env = ProcessInfo.processInfo.environment; env["OLLAMA_HOST"] = "127.0.0.1:11435"; env["OLLAMA_MAX_LOADED_MODELS"] = String(max)
+    var env = ProcessInfo.processInfo.environment; env["OLLAMA_HOST"] = "127.0.0.1:11435"; if max > 0 { env["OLLAMA_MAX_LOADED_MODELS"] = String(max) }
     if binary.path.hasPrefix(root.path + "/") { let models = root.appendingPathComponent("models"); try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true); env["OLLAMA_MODELS"] = models.path }
     p.environment = env; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
     try p.run(); server = p

@@ -6,10 +6,11 @@ const { TextDecoder } = require("node:util");
 const hash = (text) => crypto.createHash("sha256").update(text).digest("hex");
 const id = () => crypto.randomUUID();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const excluded = (name) =>
-  [".git", ".ssh", ".aws"].includes(name.toLowerCase()) ||
-  /^\.env(?:\.|$)/i.test(name) ||
-  /\.(pem|key)$/i.test(name);
+const excluded = (name, full = false) =>
+  !full &&
+  ([".git", ".ssh", ".aws"].includes(name.toLowerCase()) ||
+    (!full && /^\.env(?:\.|$)/i.test(name)) ||
+    /\.(pem|key)$/i.test(name));
 class Workspace {
   constructor(storage) {
     this.storage = storage;
@@ -24,7 +25,7 @@ class Workspace {
     this.fullComputer = false;
   }
   require(cap) {
-    if (!this.grants.has(cap))
+    if (!this.fullComputer && !this.grants.has(cap))
       throw Error("Enable " + cap + " access for this session first.");
   }
   async init() {
@@ -56,6 +57,23 @@ class Workspace {
   }
   async resolve(relative) {
     if (!this.root) throw Error("Open a project first.");
+    if (this.fullComputer) {
+      if (typeof relative !== "string" || !relative || relative.includes("\0"))
+        throw Error("Use a valid file path.");
+      let target = path.resolve(this.root, relative),
+        suffix = [];
+      for (;;) {
+        try {
+          return path.join(await fs.realpath(target), ...suffix);
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+          const parent = path.dirname(target);
+          if (parent === target) throw e;
+          suffix.unshift(path.basename(target));
+          target = parent;
+        }
+      }
+    }
     if (
       typeof relative !== "string" ||
       !relative ||
@@ -73,7 +91,7 @@ class Workspace {
           !p ||
           p === "." ||
           p === ".." ||
-          excluded(p) ||
+          excluded(p, this.fullComputer) ||
           p.endsWith(".") ||
           p.endsWith(" "),
       )
@@ -84,10 +102,18 @@ class Workspace {
       current = path.join(current, part);
       try {
         const s = await fs.lstat(current);
-        if (s.isSymbolicLink())
+        if (s.isSymbolicLink() && !this.fullComputer)
           throw Error("Symbolic-link paths are excluded.");
         const real = await fs.realpath(current);
         if (!inside(this.root, real)) throw Error("Path leaves the project.");
+        if (
+          path
+            .relative(this.root, real)
+            .split(path.sep)
+            .some((p) => excluded(p, this.fullComputer))
+        )
+          throw Error("Protected project path.");
+        current = real;
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
@@ -98,34 +124,35 @@ class Workspace {
   async read(relative) {
     const p = await this.resolve(relative),
       s = await fs.stat(p);
-    if (!s.isFile() || s.size > 1e6)
-      throw Error("Choose a regular UTF-8 file smaller than 1 MB.");
+    if (!s.isFile()) throw Error("Choose a regular UTF-8 file.");
     const content = decoder.decode(await fs.readFile(p));
     return { path: relative, content, hash: hash(content) };
   }
   async files(extra = []) {
     if (!this.root) throw Error("Open a project first.");
     const skips = new Set([
-      "node_modules",
-      ".venv",
-      "venv",
-      "vendor",
-      "build",
-      "dist",
-      ".next",
-      "__pycache__",
+      ...(this.fullComputer
+        ? []
+        : [
+            "node_modules",
+            ".venv",
+            "venv",
+            "vendor",
+            "build",
+            "dist",
+            ".next",
+            "__pycache__",
+          ]),
       ...extra,
     ]);
     const out = [];
     const walk = async (folder, depth) => {
-      if (depth > 12 || out.length >= 5000) return;
       for (const e of await fs.readdir(folder, { withFileTypes: true })) {
-        if (out.length >= 5000) break;
         if (
-          e.name.startsWith(".") ||
+          (!this.fullComputer && e.name.startsWith(".")) ||
           skips.has(e.name) ||
-          excluded(e.name) ||
-          e.isSymbolicLink()
+          excluded(e.name, this.fullComputer) ||
+          (e.isSymbolicLink() && !this.fullComputer)
         )
           continue;
         const p = path.join(folder, e.name),
@@ -136,15 +163,19 @@ class Workspace {
           continue;
         }
         if (e.isDirectory()) await walk(p, depth + 1);
-        else if (e.isFile()) out.push(rel);
+        else if (
+          e.isFile() ||
+          (e.isSymbolicLink() && (await fs.stat(p)).isFile())
+        )
+          out.push(rel);
       }
     };
     await walk(this.root, 0);
     return out.sort();
   }
   async search(query, extra = [], pathContains = "") {
-    if (typeof query !== "string" || query.length < 2)
-      throw Error("Search needs two characters.");
+    if (typeof query !== "string" || query.length === 0)
+      throw Error("Search needs a non-empty query.");
     const hits = [];
     const paths = (await this.files(extra))
       .filter((p) =>
@@ -164,8 +195,7 @@ class Workspace {
       }
       for (const [i, line] of r.content.split("\n").entries()) {
         if (line.toLowerCase().includes(query.toLowerCase()))
-          hits.push({ path: p, line: i + 1, text: line.slice(0, 350) });
-        if (hits.length >= 60) return hits;
+          hits.push({ path: p, line: i + 1, text: line });
       }
     }
     return hits;
@@ -181,12 +211,12 @@ class Workspace {
   }
   async prepare(relative, content, expected) {
     await this.resolve(relative);
-    if (typeof content !== "string" || Buffer.byteLength(content) > 1e6)
-      throw Error("Proposed file exceeds 1 MB.");
+    if (typeof content !== "string")
+      throw Error("Proposed content must be UTF-8 text.");
     const old = await this.existing(relative);
-    if (old.exists && !expected)
+    if (!this.fullComputer && old.exists && !expected)
       throw Error("Read the existing file and pass its hash first.");
-    if (expected && expected !== old.hash)
+    if (!this.fullComputer && expected && expected !== old.hash)
       throw Error("File changed; read it again.");
     const record = {
       id: id(),
@@ -254,18 +284,14 @@ class Workspace {
         ...options,
       });
       this.children.add(child);
-      let output = Buffer.alloc(0),
-        truncated = false;
-      const append = (data) => {
-        if (output.length + data.length > 1e6) truncated = true;
-        output = Buffer.concat([
-          output,
-          data.subarray(0, Math.max(0, 1e6 - output.length)),
-        ]);
-      };
+      const chunks = [];
+      const append = (data) => chunks.push(data);
       child.stdout.on("data", append);
       child.stderr.on("data", append);
-      const timer = setTimeout(() => killTree(child), options.timeout || 60000);
+      const timer =
+        Number(options.timeout) > 0
+          ? setTimeout(() => killTree(child), Number(options.timeout))
+          : null;
       child.once("error", (e) => {
         clearTimeout(timer);
         this.children.delete(child);
@@ -276,9 +302,7 @@ class Workspace {
         this.children.delete(child);
         resolve({
           exit_code: code ?? 130,
-          output:
-            output.toString("utf8") +
-            (truncated ? "\n[Output truncated at 1 MB]" : ""),
+          output: Buffer.concat(chunks).toString("utf8"),
         });
       });
     });
@@ -489,10 +513,6 @@ async function request(args, signal, onLine) {
       const { value, done } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > 12e6) {
-        await reader.cancel();
-        throw Error("Response exceeds 12 MB.");
-      }
       const chunk = utf8.decode(value, { stream: true });
       if (onLine) {
         buffer += chunk;

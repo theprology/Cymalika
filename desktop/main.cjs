@@ -10,7 +10,10 @@ const {
   powerSaveBlocker,
 } = require("electron");
 const { ModelLibrary } = require("./model-library.cjs");
+const { githubMCP } = require("./github-mcp.cjs");
 let modelLibrary;
+const { RemoteConnections } = require("./remote.cjs");
+const remoteConnections = new RemoteConnections();
 const { SecureEntry } = require("./secure-entry.cjs");
 const secureEntry = new SecureEntry(() => win);
 const { CoffeeAwake } = require("./coffee.cjs");
@@ -63,6 +66,7 @@ const reply = (id, result = null, error = null) => {
 };
 function cancel() {
   secureEntry.cancel();
+  remoteConnections.cancel();
   workspace.cancel();
   personalFiles?.cancel();
   browser.snapshot = "";
@@ -76,6 +80,40 @@ function requireComputerAccess() {
 }
 async function handle(action, a, id) {
   switch (action) {
+    case "configureExtensionAccess":
+      workspace.epoch++;
+      if (a.enabled) workspace.grants.add("extensions");
+      else workspace.grants.delete("extensions");
+      return { enabled: workspace.grants.has("extensions") };
+    case "githubMCP": {
+      workspace.require("extensions");
+      const controller = new AbortController();
+      tasks.set(id, controller);
+      const epoch = workspace.epoch;
+      try {
+        return await githubMCP(
+          a,
+          async (args, signal) => {
+            if (epoch !== workspace.epoch)
+              throw Error("GitHub connection was disconnected.");
+            workspace.require("extensions");
+            const response = await request(args, signal);
+            if (
+              epoch !== workspace.epoch ||
+              !workspace.grants.has("extensions")
+            )
+              throw Error("GitHub connection was disconnected.");
+            return response;
+          },
+          controller.signal,
+        );
+      } finally {
+        tasks.delete(id);
+      }
+    }
+    case "remoteCommand":
+      workspace.require("commands");
+      return remoteConnections.execute(a.connection, a.command);
     case "modelLibrary":
       return modelLibrary.handle(a);
     case "coffeeStatus":
@@ -91,10 +129,6 @@ async function handle(action, a, id) {
       return state;
     }
     case "saveState": {
-      if (Buffer.byteLength(JSON.stringify(a)) > 8e6)
-        throw Error(
-          "Chat storage exceeds 8 MB. Export and remove old conversations.",
-        );
       await workspace.writeJSON("state.json", a);
       return true;
     }
@@ -150,11 +184,7 @@ async function handle(action, a, id) {
     case "prepareCommand": {
       workspace.require("commands");
       if (!workspace.root) throw Error("Open a project first.");
-      if (
-        typeof a.command !== "string" ||
-        !a.command.trim() ||
-        a.command.length > 5000
-      )
+      if (typeof a.command !== "string" || !a.command.trim())
         throw Error("Invalid command.");
       const id = randomUUID();
       workspace.commands.set(id, { command: a.command, root: workspace.root });
@@ -166,7 +196,10 @@ async function handle(action, a, id) {
     case "stream": {
       const c = new AbortController();
       tasks.set(id, c);
-      const timeout = setTimeout(() => c.abort(), 180000);
+      const timeout =
+        Number(a.timeout) > 0
+          ? setTimeout(() => c.abort(), Number(a.timeout) * 1000)
+          : null;
       try {
         return await request(
           a,
@@ -183,7 +216,7 @@ async function handle(action, a, id) {
     case "setComputerAccess": {
       if (typeof a.enabled !== "boolean")
         throw Error("Computer access needs an on/off value.");
-      cancel();
+      if (!a.enabled) cancel();
       if (a.enabled && !workspace.fullComputer)
         computerBaseGrants = new Set(
           [...workspace.grants].filter((grant) =>
@@ -192,7 +225,15 @@ async function handle(action, a, id) {
         );
       workspace.fullComputer = a.enabled;
       workspace.grants = a.enabled
-        ? new Set(["files", "edits", "commands", "git", "browser", "computer"])
+        ? new Set([
+            "files",
+            "edits",
+            "commands",
+            "git",
+            "browser",
+            "computer",
+            "extensions",
+          ])
         : new Set(computerBaseGrants);
       workspace.origins = new Set();
       computer.configure([]);
@@ -228,11 +269,7 @@ async function handle(action, a, id) {
     case "prepareComputerCommand": {
       requireComputerAccess();
       const cwd = await personalFiles.directory(a.cwd);
-      if (
-        typeof a.command !== "string" ||
-        !a.command.trim() ||
-        a.command.length > 5000
-      )
+      if (typeof a.command !== "string" || !a.command.trim())
         throw Error("Invalid command.");
       const key = randomUUID();
       personalFiles.workspace.commands.set(key, {
@@ -324,12 +361,8 @@ async function handle(action, a, id) {
       const p = r.filePaths[0],
         name = path.basename(p),
         s = await fs.stat(p);
-      if (
-        !s.isFile() ||
-        s.size > (image ? 8e6 : 250000) ||
-        /^\.env(?:\.|$)|\.(pem|key)$/i.test(name)
-      )
-        throw Error("Choose a supported file within the size limit.");
+      if (!s.isFile() || /^\.env(?:\.|$)|\.(pem|key)$/i.test(name))
+        throw Error("Choose a supported regular file.");
       const data = await fs.readFile(p);
       if (image) {
         const png = data
@@ -534,6 +567,22 @@ async function verifyStartup() {
   const featureChecks = await win.webContents.executeJavaScript(`(async () => {
     const check = (condition, description) => { if (!condition) throw Error(description); };
     $("tourDialog").close();
+    $("connectionsButton").click();
+    check($("workbenchDialog").open && $("workbenchBody").textContent.includes("Connect your servers"), "VPS connection screen did not open");
+    const connectionFields = $("workbenchBody").querySelectorAll("input");
+    check(connectionFields.length === 6, "VPS connection fields are missing");
+    connectionFields[0].value = "Startup VPS"; connectionFields[1].value = "fixture.invalid"; connectionFields[4].value = "/srv/fixture";
+    [...$("workbenchBody").querySelectorAll("button")].find(b => b.textContent === "Save connection").click();
+    for (let attempt=0; attempt<100 && desk.remoteConnections.length !== 1; attempt++) await new Promise(resolve=>setTimeout(resolve,10));
+    check(desk.remoteConnections.length === 1 && desk.remoteConnections[0].host === "fixture.invalid", "SSH profile was not saved");
+    check(persisted().workbench.remoteConnections[0].name === "Startup VPS", "SSH profile would not survive restart");
+    [...$("workbenchBody").querySelectorAll("button")].find(b => b.textContent === "Disable").click();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    check(!desk.remoteConnections[0].enabled && !allTools("build").some(t => t.name === "remote_command"), "Disabled SSH connection remained available");
+    [...$("workbenchBody").querySelectorAll("button")].find(b => b.textContent === "Remove connection").click();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    check(desk.remoteConnections.length === 0, "Remove connection changed something other than the saved profile");
+    $("workbenchDialog").close();
     const originalName = settings.assistantName;
     settings.assistantName = "Atlas"; paintIdentity();
     check($("assistantBrand").textContent === "Atlas", "Assistant name did not update");
@@ -543,7 +592,7 @@ async function verifyStartup() {
     check(Array.isArray(await native("modelLibrary",{operation:"jobs"})), "Native model-library bridge unavailable");
     libraryTab = "connections"; await renderModelLibrary();
     check($("modelLibraryBody").querySelector('[aria-label="Runtime"]').options.length === 7, "Runtime connection choices did not render");
-    check($("modelLibraryBody").querySelector('[aria-label="API key (optional, session only)"]').type === "password", "Runtime key field is not protected");
+    check($("modelLibraryBody").querySelector('input[type="password"]').type === "password", "Runtime key field is not protected");
     libraryTab = "download"; await renderModelLibrary();
     check($("modelLibraryBody").querySelector('[aria-label="Model source"]').value === "huggingface", "All-format model discovery is not the default");
     check($("modelLibraryBody").querySelector('[aria-label="Find a model"]'), "Model link/search field did not render");
@@ -595,7 +644,25 @@ async function verifyStartup() {
     check(settings.explorerWidth > 300, "Explorer widening control did not work");
     check(document.querySelector(".sidebar").getBoundingClientRect().width !== before, "Explorer width did not update on screen");
     closeFileViewer();
-    return {coffee:true,appPalette:true,keyboard:true,explorer:true,sourceTabs:true,draftIsolation:true};
+    await setComputerAccess(true);
+    check(access.computerAccess && computerSession?.enabled, "Full access session was not granted");
+    const fullSave = await approveEdit({path:"full-access-check.txt",content:"Full access fixture",reason:"Isolated startup test"});
+    check(fullSave.status === "saved" && approval === null, "Full access edit waited for individual approval");
+    check((await native("readFile",{path:"full-access-check.txt"})).content === "Full access fixture", "Full access save did not reach disk");
+    const fullCommand = await approveCommand({command:"echo full-access-ok",reason:"Isolated startup test",confirmation:"May I run this fixture command?"});
+    check(fullCommand.exit_code === 0 && fullCommand.output.includes("full-access-ok") && approval === null, "Full access command did not execute automatically");
+    await setComputerAccess(false);
+    check(!access.computerAccess && !computerSession, "Full access session was not revoked");
+    busyState(true, "Fixture waiting for command approval");
+    const waitingCommand = approveCommand({command:"echo pending-full-access",reason:"Isolated startup test",confirmation:"May I run this pending check?"});
+    for (let attempt=0; attempt<100 && !approval; attempt++) await new Promise(resolve=>setTimeout(resolve,10));
+    check(approval !== null, "Fixture command was not waiting for review");
+    await setComputerAccess(true);
+    const continuedCommand = await waitingCommand;
+    check(continuedCommand.exit_code === 0 && continuedCommand.output.includes("pending-full-access") && approval === null, "Enabling Full access during a task did not continue the waiting command");
+    check($("computerAccessSwitch").checked && $("computerAccessLabel").textContent.includes("Full access"), "Full access switch and grant disagree");
+    busyState(false); await setComputerAccess(false);
+    return {coffee:true,appPalette:true,keyboard:true,explorer:true,sourceTabs:true,draftIsolation:true,fullAccess:true};
   })()`);
   if (coffee.enabled)
     throw Error("Startup checks leaked a keep-awake registration.");

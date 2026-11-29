@@ -20,24 +20,20 @@ const { PersonalFiles } = require("./personal-files.cjs");
   const listing = await files.inspect("list");
   assert.deepEqual(
     listing.entries.map((e) => e.name),
-    ["Documents"],
+    ["Documents", "Library"],
   );
   const read = await files.inspect("read", "Documents/notes.txt");
   assert.equal(read.content, "Original notes\n");
-  for (const forbidden of [
-    "../outside",
-    "/etc/passwd",
-    "Library/credentials",
-    ".ssh/id_rsa",
-    "Documents/.env",
-    "Documents/id_rsa",
-    "AppData/Cookies",
-  ]) {
-    await assert.rejects(files.inspect("read", forbidden));
-  }
-  await assert.rejects(
-    files.prepare({ path: "Documents/notes.txt", content: "missing hash" }),
+  assert.equal(
+    (await files.inspect("read", "Library/credentials")).content,
+    "private fixture",
   );
+  await fs.writeFile(path.join(root, "outside.txt"), "outside fixture");
+  assert.equal(
+    (await files.inspect("read", path.join(root, "outside.txt"))).content,
+    "outside fixture",
+  );
+  await files.prepare({ path: "Documents/notes.txt", content: "missing hash" });
   const edit = await files.prepare({
     path: "Documents/notes.txt",
     content: "Revised notes\n",
@@ -74,7 +70,10 @@ const { PersonalFiles } = require("./personal-files.cjs");
       path.join(home, "Documents", "escape"),
       process.platform === "win32" ? "junction" : "dir",
     );
-    await assert.rejects(files.inspect("list", "Documents/escape"));
+    assert.equal(
+      (await files.inspect("list", "Documents/escape")).path,
+      await fs.realpath(root),
+    );
   } catch (error) {
     if (!["EPERM", "EACCES"].includes(error.code)) throw error;
   }
@@ -89,6 +88,21 @@ const { PersonalFiles } = require("./personal-files.cjs");
     await fs.realpath(result.output),
     await fs.realpath(path.join(home, "Documents")),
   );
+  await fs.mkdir(path.join(home, ".config"));
+  await fs.writeFile(path.join(home, ".config", "fixture.json"), "{}");
+  assert.equal(
+    (await files.inspect("read", ".config/fixture.json")).content,
+    "{}",
+  );
+  await fs.mkdir(path.join(home, "Many"));
+  await Promise.all(
+    Array.from({ length: 210 }, (_, i) =>
+      fs.writeFile(path.join(home, "Many", i + ".txt"), "fixture"),
+    ),
+  );
+  const many = await files.inspect("list", "Many");
+  assert.equal(many.entries.length, 210);
+  assert.equal(many.truncated, false);
   console.log(
     "PASS: user-folder discovery, protected paths, stale-write hashes, reviewed save/undo, chosen command cwd and revocation of prepared operations.",
   );

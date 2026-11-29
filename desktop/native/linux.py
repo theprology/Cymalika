@@ -73,7 +73,7 @@ def main(a):
     def resolve(locator):
         e=app
         for index in locator['path']: e=e.get_child_at_index(index)
-        if (secure(e) and op!='fill_password') or e.get_role_name()!=locator['role'] or e.get_name()!=locator['name']: fail('The element changed. Inspect the app again.')
+        if (secure(e) and op!='fill_password' and not a.get('trusted',False)) or e.get_role_name()!=locator['role'] or e.get_name()!=locator['name']: fail('The element changed. Inspect the app again.')
         return e
     if op=='read':
         rows=[]; visited=0; warnings=[]

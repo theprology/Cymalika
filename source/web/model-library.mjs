@@ -210,9 +210,7 @@ let libraryTab = "installed",
 const completedLibraryJobs = new Set();
 function assistantName() {
   const name = String(settings.assistantName || "").trim();
-  return name && name.length <= 48 && !/[\u0000-\u001f\u007f]/.test(name)
-    ? name
-    : "CyMalika";
+  return name && !/[\u0000-\u001f\u007f]/.test(name) ? name : "CyMalika";
 }
 function paintIdentity() {
   const name = assistantName();
@@ -242,7 +240,8 @@ async function useConnection(p) {
   Object.assign(settings, connectionSettings(p.settings), {
     activeProfile: p.id,
   });
-  settings.apiKey = connectionKeys.get(connectionKey(settings)) || "";
+  settings.apiKey =
+    connectionKeys.get(connectionKey(settings)) || (await restoreCredential());
   capability = "Untested";
   await refreshModels();
   paintConnections();
@@ -849,7 +848,11 @@ function renderLibraryConnections() {
   const name = input("Connection name"),
     base = input("API base URL"),
     model = input("Server model ID"),
-    key = input("API key (optional, session only)");
+    key = input(
+      desktopPlatform === "darwin"
+        ? "API key (saved in macOS Keychain)"
+        : "API key (optional, session only)",
+    );
   key.type = "password";
   key.autocomplete = "off";
   const models = input("Models reported by server", "select");
@@ -930,7 +933,10 @@ function renderLibraryConnections() {
         },
       };
       desk.profiles.push(p);
-      if (key.value) connectionKeys.set(connectionKey(p.settings), key.value);
+      if (key.value) {
+        await rememberCredential({ ...p.settings, apiKey: key.value });
+        connectionKeys.set(connectionKey(p.settings), key.value);
+      }
       catalogModel = "";
       paintConnections();
       scheduleSave();
@@ -1026,15 +1032,17 @@ function renderLibraryEngine() {
   if (libraryRuntime?.installed) {
     const max = elem("input");
     max.type = "number";
-    max.min = "1";
-    max.max = "64";
-    max.value = String(settings.maxLoaded || 3);
-    max.setAttribute("aria-label", "Maximum loaded models");
+    max.min = "0";
+    max.value = String(settings.maxLoaded ?? 0);
+    max.setAttribute(
+      "aria-label",
+      "Loaded model preference; zero uses runtime configuration",
+    );
     c.append(
       elem(
         "p",
         "muted",
-        "Maximum models kept loaded by the engine started here. Each model consumes RAM/VRAM; the engine can evict models when memory is insufficient. Existing external engines keep their own settings.",
+        "Loaded-model preference for the engine started here (0 uses runtime configuration). Each model consumes RAM/VRAM; the engine can evict models when memory is insufficient. Existing external engines keep their own settings.",
       ),
       max,
     );

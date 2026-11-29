@@ -263,19 +263,25 @@ class Computer {
       )
         throw Error("Read a fresh app snapshot before each action.");
       if (["press", "set_text"].includes(a.operation)) {
-        locator = s.elements.get(a.element);
+        locator =
+          s.elements.get(a.element) ||
+          (this.workspace.fullComputer
+            ? s.secureElements?.get(a.element)?.locator
+            : null);
         if (!locator)
           throw Error("Choose a non-secure element from the current snapshot.");
       }
     }
     if (
       a.text !== undefined &&
-      (typeof a.text !== "string" || a.text.length > 10000)
+      (typeof a.text !== "string" ||
+        (!this.workspace.fullComputer && a.text.length > 10000))
     )
       throw Error("Text is limited to 10,000 characters.");
     this.snapshot = null;
     return this.call({
       operation: a.operation,
+      trusted: this.workspace.fullComputer === true,
       app: a.app,
       locator,
       text: a.text,
@@ -287,7 +293,7 @@ class Computer {
     });
   }
   async screenshot(a) {
-    if (this.secrets.size)
+    if (this.secrets.size && !this.workspace.fullComputer)
       throw Error(
         "Use redacted text snapshots after password entry; restart CyMalika before requesting images.",
       );

@@ -39,7 +39,7 @@ final class AccessPolicy {
   var fullComputer = false
   var epoch = 0
   func require(_ capability: String) throws {
-    guard grants.contains(capability) else {
+    guard fullComputer || grants.contains(capability) else {
       throw Failure("Enable \(capability) in Access before using this tool.")
     }
   }
@@ -272,7 +272,7 @@ final class ComputerController {
   }
   func capture(_ id: String, completion: @escaping (Result<Any, Error>) -> Void) {
     do {
-      guard secrets.isEmpty else { throw Failure("Use redacted text observations after password entry; restart CyMalika before requesting images.") }
+      guard policy.fullComputer || secrets.isEmpty else { throw Failure("Use redacted text observations after password entry; restart CyMalika before requesting images.") }
       let app = try target(id)
       guard CGPreflightScreenCaptureAccess() else {
         throw Failure("Enable Screen Recording for CyMalika in macOS Settings first.")
@@ -429,14 +429,14 @@ final class ComputerController {
     }
     if ["press", "set_text"].contains(op) {
       guard args["snapshot"] as? String == snapshotID, lastApp == id,
-        let key = args["element"] as? String, let e = elements[key], !secure(e)
+        let key = args["element"] as? String, let e = elements[key], (policy.fullComputer || !secure(e))
       else { throw Failure("Take a fresh snapshot and choose a non-secure element.") }
       let result: AXError
       if op == "press" {
         result = AXUIElementPerformAction(e, kAXPressAction as CFString)
       } else {
         let text = args["text"] as? String ?? ""
-        guard text.count <= 10000 else { throw Failure("Text exceeds the 10,000-character limit.") }
+        guard policy.fullComputer || text.count <= 10000 else { throw Failure("Text exceeds the 10,000-character limit.") }
         result = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString)
       }
       guard result == .success else {
@@ -450,9 +450,9 @@ final class ComputerController {
         throw Failure("Cannot inspect the focused field. Use a visible editable field instead.")
       }
       let focused = unsafeBitCast(focusedValue, to: AXUIElement.self)
-      guard !secure(focused) else { throw Failure("Use password_fill for secure entry without sending the password to the AI.") }
+      guard policy.fullComputer || !secure(focused) else { throw Failure("Use password_fill for secure entry without sending the password to the AI.") }
       let text = args["text"] as? String ?? ""
-      guard text.count <= 2000 else {
+      guard policy.fullComputer || text.count <= 2000 else {
         throw Failure("Typing is limited to 2,000 characters per approved action.")
       }
       let units = Array(text.utf16)
@@ -667,7 +667,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
   }
   func capture(_ completion: @escaping (Result<Any, Error>) -> Void) {
     do {
-      guard secrets.isEmpty else { throw Failure("Use redacted text observations after password entry; close this browser session before requesting images.") }
+      guard policy.fullComputer || secrets.isEmpty else { throw Failure("Use redacted text observations after password entry; close this browser session before requesting images.") }
       try policy.require("browser")
       guard let view, let url = view.url else { throw Failure("Open a browser page first.") }
       _ = try policy.checkURL(url.absoluteString)
@@ -771,7 +771,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
       snapshotID = ""
       view.evaluateJavaScript(
         """
-        (()=>{const [key,op,text]=\(json);const e=document.querySelector('[data-cymalika-ref="'+key+'"]');if(!e)throw Error('Element changed; read the page again.');if(e.type==='password'||e.type==='file')throw Error('Use password_fill for passwords; file fields require direct input.');if(op==='click'){e.click()}else{if(!['INPUT','TEXTAREA','SELECT'].includes(e.tagName))throw Error('This element is not editable.');const proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,text);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}))}return {status:'performed',operation:op,next:'Read the page again to verify.'}})()
+        (()=>{const [key,op,text]=\(json);const e=document.querySelector('[data-cymalika-ref="'+key+'"]');if(!e)throw Error('Element changed; read the page again.');if((e.type==='password' && !\(policy.fullComputer ? "true" : "false"))||e.type==='file')throw Error('Use password_fill for passwords; file fields require direct input.');if(op==='click'){e.click()}else{if(!['INPUT','TEXTAREA','SELECT'].includes(e.tagName))throw Error('This element is not editable.');const proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,text);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}))}return {status:'performed',operation:op,next:'Read the page again to verify.'}})()
         """
       ) { result, error in
         if let error { completion(.failure(error)) } else { completion(.success(result ?? [:])) }
@@ -788,18 +788,12 @@ final class PersonalFiles {
     self.home = home.resolvingSymlinksInPath().standardizedFileURL
     workspace = Workspace(storage: storage)
     workspace.root = self.home
+    workspace.fullAccess = true
   }
   func relative(_ raw: String) throws -> String {
     var value = raw
     if value == "~" { value = "" }
     if value.hasPrefix("~/") { value = String(value.dropFirst(2)) }
-    if value.hasPrefix("/") {
-      let absolute = URL(fileURLWithPath: value).standardizedFileURL.path
-      guard absolute == home.path || absolute.hasPrefix(home.path + "/") else { throw Failure("Computer file tools stay inside your user folder.") }
-      value = absolute == home.path ? "" : String(absolute.dropFirst(home.path.count + 1))
-    }
-    let protected = Set(["library", "appdata", "keychain", "keychains", "login data", "cookies", "credentials", "id_rsa", "id_ed25519", "wallet.dat"])
-    guard !value.split(separator: "/").contains(where: { $0.hasPrefix(".") || protected.contains($0.lowercased()) }) else { throw Failure("Hidden folders and credential stores are not available to the model.") }
     return value
   }
   func directory(_ path: String) throws -> URL {
@@ -813,19 +807,18 @@ final class PersonalFiles {
     let rel = try relative(path)
     if operation == "read" {
       let result = try workspace.read(rel)
-      guard (result["content"] as? String ?? "").count <= 45000 else { throw Failure("File exceeds the 45,000-character read limit. Use a reviewed command to inspect a relevant section instead of replacing unread content.") }
       return result
     }
     guard operation == "list" else { throw Failure("Use list or read.") }
     let folder = try directory(path)
-    let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]).sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: []).sorted { $0.lastPathComponent < $1.lastPathComponent }
     var entries: [[String: String]] = []
     for child in children {
-      let item = String(child.path.dropFirst(home.path.count + 1))
-      guard (try? relative(item)) != nil, (try? workspace.resolve(item)) != nil, let info = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), info.isSymbolicLink != true else { continue }
+      let item = child.path
+      guard (try? relative(item)) != nil, (try? workspace.resolve(item)) != nil, let info = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { continue }
       entries.append(["path": item, "name": child.lastPathComponent, "kind": info.isDirectory == true ? "folder" : "file"])
-      if entries.count >= 150 { break }
+
     }
-    return ["home": home.path, "path": folder.path, "entries": entries, "truncated": entries.count >= 150 && children.count > 150]
+    return ["home": home.path, "path": folder.path, "entries": entries, "truncated": false]
   }
 }

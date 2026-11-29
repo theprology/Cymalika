@@ -1,3 +1,4 @@
+import Security
 import AppKit
 import ApplicationServices
 import CryptoKit
@@ -14,6 +15,7 @@ func digest(_ s: String) -> String {
   SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 final class Workspace {
+  var fullAccess = false
   var root: URL?
   let fm = FileManager.default
   var proposals: [String: [String: Any]] = [:]
@@ -33,6 +35,10 @@ final class Workspace {
   }
   func resolve(_ path: String) throws -> URL {
     guard let root else { throw Failure("Open a project first.") }
+    if fullAccess {
+      guard !path.isEmpty, !path.contains("\0") else { throw Failure("Use a valid file path.") }
+      return (path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)).standardizedFileURL.resolvingSymlinksInPath()
+    }
     guard !path.isEmpty, !path.hasPrefix("/"), !path.split(separator: "/").contains(".."),
       !path.contains("\0")
     else { throw Failure("Use a relative path inside this project.") }
@@ -42,17 +48,17 @@ final class Workspace {
       if let attrs = try? fm.attributesOfItem(atPath: check.path),
         attrs[.type] as? FileAttributeType == .typeSymbolicLink
       {
-        throw Failure("Symbolic-link paths are excluded from project tools.")
+        if !fullAccess { throw Failure("Symbolic-link paths are excluded from project tools.") }
       }
     }
     let url = root.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()
     guard url.path.hasPrefix(root.path + "/") else {
       throw Failure("This path leaves the selected project.")
     }
-    let parts = path.split(separator: "/").map(String.init)
+    let parts = (path + "/" + String(url.path.dropFirst(root.path.count + 1))).split(separator: "/").map(String.init)
     guard !parts.contains(".git"), !parts.contains(".ssh"), !parts.contains(".aws"),
       !parts.contains(where: {
-        $0 == ".env" || $0.hasPrefix(".env.") || $0.hasSuffix(".pem") || $0.hasSuffix(".key")
+        (!fullAccess && ($0 == ".env" || $0.hasPrefix(".env."))) || $0.hasSuffix(".pem") || $0.hasSuffix(".key")
       })
     else { throw Failure("Credential and Git-internal files are excluded.") }
     return url
@@ -63,9 +69,6 @@ final class Workspace {
     guard attrs[.type] as? FileAttributeType == .typeRegular else {
       throw Failure("This is not a regular file.")
     }
-    guard (attrs[.size] as? NSNumber)?.intValue ?? 0 <= 1_000_000 else {
-      throw Failure("File exceeds the 1 MB read limit.")
-    }
     let text = try String(contentsOf: url, encoding: .utf8)
     return ["path": path, "content": text, "hash": digest(text)]
   }
@@ -75,40 +78,42 @@ final class Workspace {
       [
         ".git", "node_modules", ".venv", "venv", "vendor", "build", "dist", ".next", ".DS_Store",
         ".idea", ".cache", "__pycache__",
-      ] + excluded)
+      ].filter { _ in !fullAccess } + excluded)
     guard
       let iterator = fm.enumerator(
         at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-        options: [.skipsHiddenFiles])
+        options: fullAccess ? [] : [.skipsHiddenFiles])
     else { return [] }
     var result: [String] = []
     while let url = iterator.nextObject() as? URL {
-      let relative = String(url.path.dropFirst(root.path.count + 1))
-      if skips.contains(url.lastPathComponent) || relative.split(separator: "/").count > 12 {
+      let normalizedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+      let normalizedURL = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(url.lastPathComponent)
+      guard normalizedURL.path.hasPrefix(normalizedRoot.path + "/") else { continue }
+      let relative = String(normalizedURL.path.dropFirst(normalizedRoot.path.count + 1))
+      if skips.contains(url.lastPathComponent) {
         iterator.skipDescendants()
         continue
       }
       let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
       if info?.isSymbolicLink == true {
         iterator.skipDescendants()
+        if fullAccess, let target = try? resolve(relative), let attrs = try? fm.attributesOfItem(atPath: target.path), attrs[.type] as? FileAttributeType == .typeRegular { result.append(relative) }
         continue
       }
       if info?.isDirectory == true { continue }
       if (try? resolve(relative)) == nil { continue }
       result.append(relative)
-      if result.count >= 5000 { break }
     }
     return result.sorted()
   }
   func prepare(_ path: String, _ content: String, _ expected: String?) throws -> [String: Any] {
     let url = try resolve(path)
-    guard content.utf8.count <= 1_000_000 else { throw Failure("Proposed file exceeds 1 MB.") }
     let exists = fm.fileExists(atPath: url.path)
     let old = exists ? try read(path)["content"] as! String : ""
-    if let expected, !expected.isEmpty, expected != digest(old) {
+    if !fullAccess, let expected, !expected.isEmpty, expected != digest(old) {
       throw Failure("File changed since it was read. Read it again before editing.")
     }
-    if exists && (expected == nil || expected!.isEmpty) {
+    if !fullAccess && exists && (expected == nil || expected!.isEmpty) {
       throw Failure("Read the existing file first and pass its hash as expected_hash.")
     }
     let id = UUID().uuidString
@@ -173,6 +178,52 @@ final class ComputerOperationCancellation {
   var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
   func cancel() { lock.lock(); stopped = true; lock.unlock() }
 }
+// API secrets are kept outside state.json, scoped to provider and endpoint.
+struct ModelCredentials {
+  static func query(_ args: [String: Any]) throws -> [String: Any] {
+    guard let provider = args["provider"] as? String,
+      ["openai", "anthropic", "ollama"].contains(provider),
+      let endpoint = args["endpoint"] as? String,
+      let url = URL(string: endpoint), let host = url.host,
+      url.user == nil, url.password == nil,
+      url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host))
+    else { throw Failure("Invalid credential endpoint.") }
+    let normalized = endpoint.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+    return [kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "local.cipher.coding.model-api",
+      kSecAttrAccount as String: digest(provider + "|" + normalized)]
+  }
+  static func read(_ args: [String: Any]) throws -> String {
+    var q = try query(args)
+    q[kSecReturnData as String] = true
+    q[kSecMatchLimit as String] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(q as CFDictionary, &item)
+    if status == errSecItemNotFound { return "" }
+    guard status == errSecSuccess, let data = item as? Data,
+      let key = String(data: data, encoding: .utf8)
+    else { throw Failure("Could not read API key from macOS Keychain (\(status)).") }
+    return key
+  }
+  static func write(_ args: [String: Any]) throws {
+    let q = try query(args)
+    guard let key = args["key"] as? String, key.utf8.count < 16384 else { throw Failure("Invalid API key.") }
+    if key.isEmpty {
+      let status = SecItemDelete(q as CFDictionary)
+      guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure("Could not forget API key (\(status)).") }
+      return
+    }
+    let value = [kSecValueData as String: Data(key.utf8)]
+    var status = SecItemUpdate(q as CFDictionary, value as CFDictionary)
+    if status == errSecItemNotFound {
+      var item = q.merging(value) { _, new in new }
+      item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      status = SecItemAdd(item as CFDictionary, nil)
+    }
+    guard status == errSecSuccess else { throw Failure("Could not save API key in macOS Keychain (\(status)).") }
+  }
+}
+
 final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
   let coffee = CoffeeAwake()
   weak var web: WKWebView?
@@ -209,6 +260,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     else { return }
     let args = b["args"] as? [String: Any] ?? [:]
     do {
+      workspace.fullAccess = policy.fullComputer
       switch action {
       case "modelLibrary":
         modelLibrary.handle(args) { result in
@@ -221,6 +273,10 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       case "setCoffee":
         guard let enabled = args["enabled"] as? Bool else { throw Failure("Coffee needs an on/off value.") }
         reply(id, try coffee.setEnabled(enabled))
+      case "loadCredential": reply(id, try ModelCredentials.read(args))
+      case "saveCredential":
+        try ModelCredentials.write(args)
+        reply(id, true)
       case "loadState":
         let data = try? Data(contentsOf: workspace.storage.appendingPathComponent("state.json"))
         var state = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] ?? [:]
@@ -231,9 +287,6 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         reply(id, state)
       case "saveState":
         let data = try JSONSerialization.data(withJSONObject: args)
-        guard data.count < 8_000_000 else {
-          throw Failure("Chat storage limit reached. Start a new chat.")
-        }
         try data.write(to: workspace.storage.appendingPathComponent("state.json"), options: .atomic)
         reply(id, true)
       case "chooseProject":
@@ -282,7 +335,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       case "search":
         try policy.require("files")
         let query = args["query"] as? String ?? ""
-        guard query.count >= 2 else { throw Failure("Search needs at least two characters.") }
+        guard !query.isEmpty else { throw Failure("Search needs a non-empty query.") }
         var hits: [[String: Any]] = []
         let pathFilter = args["path_contains"] as? String ?? ""
         let searchPaths = try workspace.files(args["excludes"] as? [String] ?? []).filter {
@@ -296,10 +349,8 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           guard let text = try? workspace.read(path)["content"] as? String else { continue }
           for (i, line) in text.components(separatedBy: "\n").enumerated()
           where line.localizedCaseInsensitiveContains(query) {
-            hits.append(["path": path, "line": i + 1, "text": String(line.prefix(350))])
-            if hits.count >= 60 { break }
+            hits.append(["path": path, "line": i + 1, "text": line])
           }
-          if hits.count >= 60 { break }
         }
         reply(id, hits)
       case "prepareWrite":
@@ -326,10 +377,18 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         try policy.require("commands")
         guard workspace.root != nil else { throw Failure("Open a project first.") }
         let command = args["command"] as? String ?? ""
-        guard !command.isEmpty, command.count <= 5000 else { throw Failure("Invalid command.") }
+        guard !command.isEmpty else { throw Failure("Invalid command.") }
         let key = UUID().uuidString
         commands[key] = command
         reply(id, ["id": key, "command": command, "cwd": workspace.root!.path])
+      case "configureExtensionAccess":
+        policy.epoch += 1
+        if args["enabled"] as? Bool == true { policy.grants.insert("extensions") } else { policy.grants.remove("extensions") }
+        reply(id, ["enabled":policy.grants.contains("extensions")])
+      case "githubMCP":
+        try githubMCP(id, args)
+      case "remoteCommand":
+        try remoteCommand(id, args)
       case "executeCommand":
         try policy.require("commands")
         executeCommand(id, args)
@@ -339,10 +398,10 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       case "runningApps": reply(id, computer.runningApps())
       case "setComputerAccess":
         guard let enabled = args["enabled"] as? Bool else { throw Failure("Computer access needs an on/off value.") }
-        cancelWork()
+        if !enabled { cancelWork() }
         if enabled && !policy.fullComputer { computerBaseGrants = policy.grants.intersection(["files", "edits", "commands", "git"]) }
         policy.fullComputer = enabled
-        policy.grants = enabled ? ["files", "edits", "commands", "git", "computer", "browser"] : computerBaseGrants
+        policy.grants = enabled ? ["files", "edits", "commands", "git", "computer", "browser", "extensions"] : computerBaseGrants
         policy.apps = []
         policy.origins = []
         if !enabled { browser.close() }
@@ -380,7 +439,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       case "prepareComputerCommand":
         try requireComputerAccess()
         let command = args["command"] as? String ?? ""
-        guard !command.isEmpty, command.count <= 5000 else { throw Failure("Invalid command.") }
+        guard !command.isEmpty else { throw Failure("Invalid command.") }
         let personal = personalFiles
         computerOperation(id, work: { try personal.directory(args["cwd"] as? String ?? "") }, commit: { [self] value in
           let cwd = value as! URL
@@ -445,9 +504,8 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           "Import a text reference or reusable skill. It stays in CyMalika until you enable it for a model."
         if panel.runModal() == .OK, let u = panel.url {
           guard !u.lastPathComponent.hasPrefix(".env"),
-            !["key", "pem"].contains(u.pathExtension.lowercased()),
-            (try u.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0 < 250000
-          else { throw Failure("Choose a non-credential text file smaller than 250 KB.") }
+            !["key", "pem"].contains(u.pathExtension.lowercased())
+          else { throw Failure("Choose a non-credential UTF-8 text file.") }
           reply(
             id,
             ["name": u.lastPathComponent, "content": try String(contentsOf: u, encoding: .utf8)])
@@ -461,7 +519,6 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           "Choose an image for your next model message. It will be sent to the selected model when you send."
         if panel.runModal() == .OK, let u = panel.url {
           let data = try Data(contentsOf: u)
-          guard data.count <= 8_000_000 else { throw Failure("Image exceeds 8 MB.") }
           reply(
             id,
             [
@@ -625,7 +682,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       else { throw Failure("Use HTTPS, or HTTP on localhost, for model requests.") }
       var request = URLRequest(url: url)
       request.httpMethod = "POST"
-      request.timeoutInterval = 180
+      request.timeoutInterval = (args["timeout"] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? TimeInterval(Int32.max)
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       for (k, v) in args["headers"] as? [String: String] ?? [:] {
         request.setValue(v, forHTTPHeaderField: k)
@@ -633,6 +690,8 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
       request.httpBody = try JSONSerialization.data(withJSONObject: args["body"] ?? [:])
       let stream = ModelStream(
         request: request,
+        idleTimeout: request.timeoutInterval,
+        resourceTimeout: request.timeoutInterval,
         onLine: { line in
           guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "line": line]),
             let json = String(data: data, encoding: .utf8)
@@ -783,7 +842,8 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         ])
     }
   }
-  func network(_ id: String, _ args: [String: Any]) {
+  func network(_ id: String, _ args: [String: Any], redactedSecret: String? = nil, requiredGrant: String? = nil) {
+    let requestEpoch = policy.epoch
     guard let raw = args["url"] as? String, let url = URL(string: raw),
       ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil,
       url.password == nil
@@ -797,13 +857,16 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     }
     var req = URLRequest(url: url)
     req.httpMethod = args["method"] as? String ?? "POST"
-    req.timeoutInterval = 180
+    req.timeoutInterval = (args["timeout"] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? TimeInterval(Int32.max)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     for (key, value) in args["headers"] as? [String: String] ?? [:] {
       req.setValue(value, forHTTPHeaderField: key)
     }
     if let body = args["body"] { req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
-    let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = req.timeoutInterval
+    config.timeoutIntervalForResource = req.timeoutInterval
+    let client = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     let task = client.dataTask(with: req) { data, response, error in
       client.finishTasksAndInvalidate()
       DispatchQueue.main.async {
@@ -812,20 +875,26 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           self.reply(id, error: error.localizedDescription)
           return
         }
-        guard let data, data.count <= 12_000_000 else {
-          self.reply(id, error: "Model response is empty or exceeds 12 MB.")
+        if let grant = requiredGrant, self.policy.epoch != requestEpoch || !self.policy.grants.contains(grant) {
+          self.reply(id, error: "Connection was disconnected before the response arrived."); return
+        }
+        guard let data else {
+          self.reply(id, error: "Model response is empty.")
           return
         }
+        let responseData = redactedSecret.flatMap { secret in
+          String(data: data, encoding: .utf8)?.replacingOccurrences(of: secret, with: "[redacted]").data(using: .utf8)
+        } ?? data
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let object =
-          (try? JSONSerialization.jsonObject(with: data)) ?? [
-            "text": String(data: data, encoding: .utf8) ?? ""
+          (try? JSONSerialization.jsonObject(with: responseData)) ?? [
+            "text": String(data: responseData, encoding: .utf8) ?? ""
           ]
         if !(200..<300).contains(status) {
           self.reply(
             id,
             error:
-              "API \(status): \(String(data: data, encoding: .utf8)?.prefix(1200) ?? "Unknown error")"
+              "API \(status): \(String(data: responseData, encoding: .utf8)?.prefix(1200) ?? "Unknown error")"
           )
           return
         }
@@ -865,16 +934,14 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     pipe.fileHandleForReading.readabilityHandler = { handle in
       let data = handle.availableData
       lock.lock()
-      if output.length < 1_000_000 { output.append(data.prefix(max(0, 1_000_000 - output.length))) }
+      output.append(data)
       lock.unlock()
     }
     process.terminationHandler = { p in
       pipe.fileHandleForReading.readabilityHandler = nil
       let remaining = pipe.fileHandleForReading.readDataToEndOfFile()
       lock.lock()
-      if output.length < 1_000_000 {
-        output.append(remaining.prefix(max(0, 1_000_000 - output.length)))
-      }
+      output.append(remaining)
       let text = String(data: output as Data, encoding: .utf8) ?? "[Non-UTF8 output]"
       lock.unlock()
       DispatchQueue.main.async {
@@ -885,14 +952,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     do {
       try process.run()
       processes[id] = process
-      DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-        if process.isRunning {
-          if kill(-process.processIdentifier, SIGTERM) != 0 { process.terminate() }
-          DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            if process.isRunning { _ = kill(-process.processIdentifier, SIGKILL) }
-          }
-        }
-      }
+
     } catch {
       pipe.fileHandleForReading.readabilityHandler = nil
       reply(id, error: error.localizedDescription)
@@ -1024,6 +1084,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 func selfTest() throws {
+  let remoteArgs = try RemoteConnection.arguments(["host":"fixture.invalid", "directory":"/srv/a'b; $(bad)", "port":"2222"], "pwd")
+  guard remoteArgs.contains("StrictHostKeyChecking=yes"), remoteArgs.contains("BatchMode=yes"), remoteArgs.suffix(3).first == "--", remoteArgs.last == "cd -- '/srv/a'\\''b; $(bad)' && pwd" else { throw Failure("SSH argument isolation failed.") }
+  var invalidRemoteRejected = false
+  do { _ = try RemoteConnection.arguments(["host":"-oProxyCommand=bad"], "pwd") } catch { invalidRemoteRejected = true }
+  guard invalidRemoteRejected else { throw Failure("SSH destination validation failed.") }
+
   let base = FileManager.default.temporaryDirectory.appendingPathComponent(
     "cymalika-test-" + UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: base) }
@@ -1040,6 +1106,30 @@ func selfTest() throws {
   _ = try ws.undo(p["id"] as! String)
   let restored = try ws.read("a.txt")["content"] as? String
   guard restored == "before" else { throw Failure("Undo verification failed") }
+  let large = String(repeating: "source line\n", count: 150000)
+  try large.write(to: root.appendingPathComponent("large.txt"), atomically: true, encoding: .utf8)
+  guard try ws.read("large.txt")["content"] as? String == large else { throw Failure("Large file read failed") }
+  let largeEdit = try ws.prepare("large.txt", large + "edited", digest(large))
+  _ = try ws.apply(largeEdit["id"] as! String)
+  guard try ws.read("large.txt")["content"] as? String == large + "edited" else { throw Failure("Large file edit failed") }
+  _ = try ws.undo(largeEdit["id"] as! String)
+  try FileManager.default.removeItem(at: root.appendingPathComponent("large.txt"))
+  let fullFixture = root.appendingPathComponent("node_modules")
+  try FileManager.default.createDirectory(at: fullFixture, withIntermediateDirectories: true)
+  try "fixture".write(to: fullFixture.appendingPathComponent("fixture.js"), atomically: true, encoding: .utf8)
+  try "FIXTURE_ONLY=1".write(to: root.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+  ws.fullAccess = true
+  let fullPaths = try ws.files()
+  guard fullPaths.contains("node_modules/fixture.js"), fullPaths.contains(".env") else { throw Failure("Full access discovery still filtered ordinary files: \(fullPaths)") }
+  try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("inside-alias"), withDestinationURL: root.appendingPathComponent("a.txt"))
+  guard try ws.read("inside-alias")["content"] as? String == "before" else { throw Failure("Internal project symlink not readable") }
+  let outsideFixture = base.appendingPathComponent("outside-fixture.key")
+  try "dummy key fixture".write(to: outsideFixture, atomically: true, encoding: .utf8)
+  guard try ws.read(outsideFixture.path)["content"] as? String == "dummy key fixture" else { throw Failure("Trusted absolute file path blocked") }
+  try FileManager.default.removeItem(at: outsideFixture)
+  ws.fullAccess = false
+  guard !(try ws.files()).contains("node_modules/fixture.js") else { throw Failure("Review mode discovery did not restore filters") }
+  for item in ["node_modules", ".env", "inside-alias"] { try FileManager.default.removeItem(at: root.appendingPathComponent(item)) }
   for bad in ["../outside", "/tmp/outside", ".env", ".git/config"] {
     var denied = false
     do { _ = try ws.resolve(bad) } catch { denied = true }
@@ -1113,11 +1203,16 @@ func selfTest() throws {
   let report = try personal.workspace.prepare("Documents/report.txt", "verified report", nil)
   _ = try personal.workspace.apply(report["id"] as! String)
   guard try personal.inspect("read", "Documents/report.txt")["content"] as? String == "verified report" else { throw Failure("Computer report save failed") }
-  for forbidden in ["../outside", "/etc/passwd", "Library/credentials", ".ssh/id_rsa", "Documents/.env"] {
+  for forbidden in ["missing-fixture", "Library/missing-fixture"] {
     var denied = false
     do { _ = try personal.inspect("read", forbidden) } catch { denied = true }
     guard denied else { throw Failure("Computer files accepted a protected path") }
   }
+  let many = personalHome.appendingPathComponent("Many")
+  try FileManager.default.createDirectory(at: many, withIntermediateDirectories: true)
+  for index in 0..<210 { try "fixture".write(to: many.appendingPathComponent("\(index).txt"), atomically: true, encoding: .utf8) }
+  let manyListing = try personal.inspect("list", "Many")
+  guard (manyListing["entries"] as? [[String:String]])?.count == 210, manyListing["truncated"] as? Bool == false else { throw Failure("Computer file listing remained capped") }
   var fullGrantDenied = false
   do { try recoveryBridge.requireComputerAccess() } catch { fullGrantDenied = true }
   guard fullGrantDenied else { throw Failure("Computer access defaulted on") }

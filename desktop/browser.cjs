@@ -145,7 +145,7 @@ class Browser {
       throw Error("Read a fresh page snapshot first.");
     if (
       !["click", "fill"].includes(a.operation) ||
-      String(a.text || "").length > 10000
+      (!this.workspace.fullComputer && String(a.text || "").length > 10000)
     )
       throw Error("Invalid browser action.");
     const args = JSON.stringify({
@@ -155,7 +155,7 @@ class Browser {
     });
     this.snapshot = "";
     return wc.executeJavaScript(
-      `(()=>{const a=${args},e=window.__cymalikaBrowserElements?.[a.element];if(!e||!e.isConnected||!e.getClientRects().length||e.type==='password'||e.type==='file')throw Error('Choose a visible non-sensitive element from a fresh snapshot.');if(a.operation==='fill'){if(!['INPUT','TEXTAREA'].includes(e.tagName))throw Error('Choose a text field.');const setter=Object.getOwnPropertyDescriptor(e.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype,'value').set;setter.call(e,a.text);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}else e.click();return {status:'performed',url:location.href}})()`,
+      `(()=>{const a=${args},e=window.__cymalikaBrowserElements?.[a.element];if(!e||!e.isConnected||!e.getClientRects().length||(e.type==='password'&&!${this.workspace.fullComputer ? "true" : "false"})||e.type==='file')throw Error('Choose a visible non-sensitive element from a fresh snapshot.');if(a.operation==='fill'){if(!['INPUT','TEXTAREA'].includes(e.tagName))throw Error('Choose a text field.');const setter=Object.getOwnPropertyDescriptor(e.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype,'value').set;setter.call(e,a.text);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}else e.click();return {status:'performed',url:location.href}})()`,
     );
   }
   denyPermissions(clearGrants = true) {
@@ -248,7 +248,7 @@ class Browser {
     }
   }
   async capture() {
-    if (this.secrets.size)
+    if (this.secrets.size && !this.workspace.fullComputer)
       throw Error(
         "Use redacted text snapshots after password entry; close this browser session before requesting images.",
       );

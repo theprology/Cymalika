@@ -6,7 +6,7 @@
 
 A free, open-source desktop coding agent for **Ollama and compatible model APIs**, on **macOS, Windows, and Linux**. Chat with your model, explore a project, review file edits, and run checks in one app.
 
-**Set up models inside the app · Ask, Plan & Build · Project Explorer · Computer access**
+**Models & APIs · Ask, Plan & Build · Project memory · VPS & GitHub tools**
 
 [**Download the latest CyMalika**](https://github.com/theprology/Cymalika/releases/latest) · [Report a bug](https://github.com/theprology/Cymalika/issues/new) · [Read the walkthrough](docs/WALKTHROUGH.md)
 
@@ -18,7 +18,11 @@ A free, open-source desktop coding agent for **Ollama and compatible model APIs*
 
 CyMalika brings conversations, project files, plans, and tools into one desktop app. Open your project, choose an installed model, and describe what you want to build. CyMalika gives the model tools to find relevant files, propose edits, and request checks. You review actions before they run.
 
-In CyMalika, **Computer access** is one session switch for app discovery, web browsing and user-folder files. Turn it on and describe a task; the model chooses the tools it needs. Review proposed actions in chat, use Stop to interrupt, and turn access off to disconnect. [How to use computer access](docs/COMPUTER_USE.md).
+**Full access** is a session switch for available app, browser, file and command tools. When on, permitted actions run directly; when off, edits and commands are reviewed. Stop interrupts the current task. Operating-system permissions and your model/provider capabilities still apply. [Full access](docs/FULL_ACCESS.md) · [Computer tools](docs/COMPUTER_USE.md).
+
+**Connect your servers and GitHub.** Save an SSH profile for an existing VPS and connect a project to GitHub using the GitHub CLI login on your computer. Credentials stay in the native connection layer, outside model requests. Start with a read-only check before asking for changes. [Connection setup](docs/SERVER_CONNECTIONS.md).
+
+**Pick up where you left off.** Chats and project history survive app restarts. Completed tool results remain available during a task, and repeated read-only checks can reuse evidence instead of running again. [Project memory](docs/PROJECT_MEMORY.md).
 
 CyMalika itself needs no account or subscription. For local use, keep your existing Ollama/model or install the internal engine and download a chosen model inside CyMalika. Cloud APIs are another option and may charge separately. Downloads start only after you review and confirm them; CyMalika never silently switches your selected model.
 
@@ -179,3 +183,7 @@ Turn on **Give me a coffee** in the sidebar to keep your whole computer awake wh
 Expand folders in **Explorer**, or search by filename/path. Drag its right edge to make file names wider. Click a file to open the source viewer; files open in tabs with line numbers and syntax colours. **Edit file** starts a draft, **Review my edits** asks you to approve the save, and **Back to chat** returns to your conversation. Switching tabs preserves drafts.
 
 Press **Enter** to send a message, **Shift+Enter** for a new line, or **Command/Ctrl+Enter** to send.
+
+### Connect a VPS or SSH server
+
+Use **VPS & connections** to save an existing server, test it and let your model inspect files or run remote commands. Full access runs commands without individual approval cards. Keys stay on your computer. See the [step-by-step server guide](docs/SERVER_CONNECTIONS.md) for setup, SSH trust and troubleshooting.

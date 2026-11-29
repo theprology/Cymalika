@@ -42,15 +42,18 @@ const defaults = {
   assistantName: "CyMalika",
   activeProfile: "",
   keepAlive: "5m",
-  maxLoaded: 3,
+  maxLoaded: 0,
   provider: "ollama",
   endpoint: "http://localhost:11434",
   model: "",
   protocol: "auto",
   context: 16384,
-  maxTokens: 4096,
+  maxTokens: 0,
+  recoveryPolicy: "continue",
+  requestTimeout: 0,
+  agentPrompt: "",
   temperature: 0.2,
-  rounds: 12,
+  rounds: 0,
   thinking: "default",
   excludes: "",
   instructions: "",
@@ -64,6 +67,7 @@ const defaults = {
 let settings = { ...defaults, apiKey: "" },
   projects = [],
   chats = [],
+  projectChats = {},
   project = null,
   files = [],
   current = null,
@@ -384,7 +388,12 @@ function persisted() {
   return {
     settings: safe,
     projects,
-    chats: chats.slice(0, 40).map((c) => ({
+    session: {
+      projectPath: project?.path || "",
+      chatId: current?.id || "",
+      projectChats,
+    },
+    chats: chats.map((c) => ({
       ...c,
       messages: c.messages.map(({ images, ...m }) =>
         images?.length
@@ -399,6 +408,25 @@ function persisted() {
     })),
     workbench: desk,
   };
+}
+async function rememberCredential(s = settings) {
+  if (desktopPlatform === "darwin")
+    await native("saveCredential", {
+      provider: s.provider,
+      endpoint: s.endpoint,
+      key: s.apiKey || "",
+    });
+  // Replacing or forgetting a key must also replace the session copy used by profiles.
+  if (s.apiKey) connectionKeys.set(connectionKey(s), s.apiKey);
+  else connectionKeys.delete(connectionKey(s));
+}
+async function restoreCredential(s = settings) {
+  if (desktopPlatform !== "darwin") return "";
+  const key = await native("loadCredential", {
+    provider: s.provider,
+    endpoint: s.endpoint,
+  });
+  return typeof key === "string" ? key : "";
 }
 async function save() {
   try {
@@ -612,7 +640,7 @@ function updateContext() {
       "span",
       "",
       access.computerAccess
-        ? "Computer access ON · Apps, web & files"
+        ? "Full access ON · Apps, web, files & commands"
         : project
           ? `▱ ${name} · ${files.length.toLocaleString()} files`
           : connectedApp && access.computer
@@ -624,9 +652,11 @@ function updateContext() {
       "",
       attachments.length
         ? `${attachments.length} file(s) attached`
-        : connectedApp && access.computer
-          ? "Review computer actions before they run"
-          : "Review edits and commands before they run",
+        : access.computerAccess
+          ? "Routine edits and commands run automatically · Stop to interrupt"
+          : connectedApp && access.computer
+            ? "Review computer actions before they run"
+            : "Review edits and commands before they run",
     ),
   );
   $("privacyLabel").textContent =
@@ -653,7 +683,7 @@ async function chooseProject() {
     failure(e);
   }
 }
-async function activateProject(p) {
+async function activateProject(p, preferredChatId = null) {
   fileOpenRequest++;
   openFileTabs.clear();
   expandedFolders.clear();
@@ -669,12 +699,19 @@ async function activateProject(p) {
   renderProjects();
   renderFiles();
   updateContext();
-  newChat();
+  const candidates = chats.filter((c) => c.project === p.path);
+  const remembered = preferredChatId || projectChats[p.path];
+  const previous =
+    candidates.find((c) => c.id === remembered) ||
+    projectConversations(chats, p.path)[0] ||
+    candidates[0];
+  if (previous) resumeConversation(previous);
+  else newChat();
   await save();
   loadRevisions();
   toast("Opened " + p.name);
 }
-async function restoreProject(p) {
+async function restoreProject(p, preferredChatId = null) {
   if (hasFileDrafts())
     return toast(
       "Review or discard your open file drafts before switching projects.",
@@ -685,7 +722,8 @@ async function restoreProject(p) {
       path: p.path,
       excludes: exclusions(),
     });
-    await activateProject(data);
+    await activateProject(data, preferredChatId);
+    return true;
   } catch (e) {
     failure(e);
   }
@@ -946,6 +984,7 @@ function showMessage(role, content, time = Date.now()) {
 function record(role, content) {
   const msg = { role, content, time: Date.now() };
   current.display.push(msg);
+  current.updated = msg.time;
   showMessage(role, content, msg.time);
   scheduleSave();
 }
@@ -963,6 +1002,7 @@ function newChat() {
     created: Date.now(),
   };
   chats.unshift(current);
+  if (project) projectChats[project.path] = current.id;
   $("messages").replaceChildren();
   $("welcome").classList.remove("hidden");
   $("chatTitle").textContent = current.title;
@@ -972,6 +1012,54 @@ function newChat() {
   updateGoalLabel();
   updateAttachmentHint();
   scheduleSave();
+}
+function resumeConversation(chat) {
+  current = chat;
+  if (chat.project) projectChats[chat.project] = chat.id;
+  const answered = new Set(
+    chat.messages.filter((m) => m.role === "tool").map((m) => m.callId),
+  );
+  for (const message of [...chat.messages]) {
+    for (const call of message.toolCalls || []) {
+      if (!answered.has(call.id)) {
+        chat.messages.push({
+          role: "tool",
+          name: call.name,
+          callId: call.id,
+          content: JSON.stringify({
+            status: "interrupted",
+            error:
+              "The previous session ended before this action returned. It was not replayed. Check current state before deciding what to do next.",
+          }),
+        });
+        answered.add(call.id);
+      }
+    }
+  }
+  $("messages").replaceChildren();
+  for (const m of chat.display) showMessage(m.role, m.content, m.time);
+  $("welcome").classList.toggle("hidden", chat.display.length > 0);
+  $("chatTitle").textContent = chat.title;
+  setMode(chat.mode || "build");
+  $("historyDialog").open && $("historyDialog").close();
+  updateGoalLabel();
+  updateAttachmentHint();
+  scheduleSave();
+}
+async function resumeSavedSession(stored) {
+  projectChats = { ...stored.session?.projectChats };
+  const path = stored.session?.projectPath;
+  const last =
+    projects.find((p) => p.path === path) ||
+    (!stored.session ? projects[0] : null);
+  if (last && (await restoreProject(last, stored.session?.chatId))) return;
+  newChat();
+  if (!last && stored.session?.chatId) {
+    const chat = chats.find(
+      (c) => c.id === stored.session.chatId && !c.project,
+    );
+    if (chat) resumeConversation(chat);
+  }
 }
 function setMode(mode) {
   if (busy) return;
@@ -991,22 +1079,28 @@ function setMode(mode) {
 function showHistory() {
   const box = $("chatList");
   box.replaceChildren();
-  for (const c of chats.filter((c) => c.display.length)) {
+  for (const c of [...chats]
+    .filter((c) => c.display.length)
+    .sort((a, b) => (b.updated || b.created) - (a.updated || a.created))) {
     const b = button("", "", () => {
       if (busy) return toast("Stop the current task first.");
-      if (c.project && c.project !== project?.path)
-        return toast("Open that project first: " + c.project);
-      current = c;
-      $("messages").replaceChildren();
-      for (const m of c.display) showMessage(m.role, m.content, m.time);
-      $("welcome").classList.add("hidden");
-      $("chatTitle").textContent = c.title;
-      setMode(c.mode || "build");
-      $("historyDialog").close();
+      if (c.project && c.project !== project?.path) {
+        const saved = projects.find((p) => p.path === c.project);
+        if (!saved)
+          return toast("Open that project folder first: " + c.project);
+        restoreProject(saved, c.id);
+        return;
+      }
+      resumeConversation(c);
     });
     b.append(
       elem("span", "", c.title),
-      elem("small", "", new Date(c.created).toLocaleDateString()),
+      elem(
+        "small",
+        "",
+        (c.project ? c.project.split(/[\\/]/).at(-1) + " · " : "") +
+          new Date(c.updated || c.created).toLocaleDateString(),
+      ),
     );
     box.append(b);
   }
@@ -1148,11 +1242,17 @@ function settingsOpen() {
     "thinking",
     "excludes",
     "instructions",
+    "agentPrompt",
+    "recoveryPolicy",
+    "requestTimeout",
     "fontSize",
     "assistantName",
     "keepAlive",
   ])
     $(key).value = settings[key];
+  $("agentPrompt").value = settings.agentPrompt || DEFAULT_AGENT_PROMPT;
+  $("effectivePrompt").value =
+    current?.lastSystemPrompt || "No model request in this chat yet.";
   $("apiKey").value = settings.apiKey;
   $("modelId").value = settings.model;
   setTheme(settings.theme);
@@ -1161,10 +1261,8 @@ function settingsOpen() {
 async function settingsSave(event) {
   event.preventDefault();
   const alias = $("assistantName").value.trim();
-  if (alias.length > 48 || /[\u0000-\u001f\u007f]/.test(alias))
-    return toast(
-      "Use a name up to 48 characters, without line breaks or control characters.",
-    );
+  if (/[\u0000-\u001f\u007f]/.test(alias))
+    return toast("Use a name without line breaks or control characters.");
   let url;
   try {
     url = new URL($("endpoint").value);
@@ -1181,17 +1279,18 @@ async function settingsSave(event) {
     return toast(
       "Use HTTPS, or HTTP on localhost, without credentials in the URL.",
     );
+  const contextSize = Number($("context").value);
   const rounds = Number($("rounds").value),
     tokens = Number($("maxTokens").value),
     temp = Number($("temperature").value);
   if (
-    ![rounds, tokens, temp].every(Number.isFinite) ||
+    ![rounds, tokens, temp, contextSize].every(Number.isFinite) ||
+    !Number.isInteger(contextSize) ||
+    contextSize < 1024 ||
     !Number.isInteger(rounds) ||
     !Number.isInteger(tokens) ||
-    rounds < 1 ||
-    rounds > 30 ||
-    tokens < 256 ||
-    tokens > 16384 ||
+    rounds < 0 ||
+    tokens < 0 ||
     temp < 0 ||
     temp > 2
   )
@@ -1209,6 +1308,9 @@ async function settingsSave(event) {
     "thinking",
     "excludes",
     "instructions",
+    "agentPrompt",
+    "recoveryPolicy",
+    "requestTimeout",
     "fontSize",
     "assistantName",
     "keepAlive",
@@ -1218,6 +1320,12 @@ async function settingsSave(event) {
   settings.apiKey = $("apiKey").value;
   settings.model = $("modelId").value.trim();
   settings.endpoint = settings.endpoint.replace(/\/+$/, "");
+  try {
+    await rememberCredential();
+  } catch (e) {
+    failure(e);
+    return;
+  }
   document.body.style.setProperty("--font", settings.fontSize + "px");
   capability = "Untested";
   paintIdentity();
@@ -1227,7 +1335,11 @@ async function settingsSave(event) {
   await refreshModels();
   if (project) await refreshFiles();
   updateContext();
-  toast("Settings saved. API key remains session-only.");
+  toast(
+    desktopPlatform === "darwin"
+      ? "Settings saved. API key stored in macOS Keychain."
+      : "Settings saved. API key remains session-only.",
+  );
 }
 function changeCard(p, reason) {
   const card = elem("div", "change-card");
@@ -1278,6 +1390,33 @@ async function approveEdit(args) {
   });
   if (cancelled || epoch !== taskEpoch)
     return { error: "Task stopped before approval." };
+  if (fullAccessAllows(args)) {
+    const preview = changeCard(p, args.reason);
+    const result = await runWithFullAccess(
+      "Save " + args.path,
+      args,
+      async () => {
+        const saved = await native("applyWrite", { proposal: p.id });
+        if (epoch !== taskEpoch || cancelled) return { status: "stopped" };
+        taskEdits++;
+        preview.append(elem("p", "muted", "Saved · checkpoint created."));
+        const undo = button("↶ Undo this save", "button subtle", async () => {
+          if (busy) return toast("Wait for the task to finish before undoing.");
+          await native("undo", { revision: p.id });
+          undo.disabled = true;
+          preview.append(elem("p", "muted", "Restored previous contents."));
+          addActivity("Checkpoint restored", p.path);
+          await refreshFiles();
+        });
+        preview.append(undo);
+        addActivity("File saved with Full access", args.path);
+        await refreshFiles();
+        return saved;
+      },
+      preview,
+    );
+    return result;
+  }
   const card = changeCard(p, args.reason);
   const actions = elem("div", "approval-actions");
   card.append(actions);
@@ -1291,6 +1430,7 @@ async function approveEdit(args) {
   addActivity("Edit needs approval", args.path);
   return new Promise((resolve) => {
     let decided = false;
+    let executing = false;
     const finish = (result) => {
       if (decided) return;
       decided = true;
@@ -1298,6 +1438,7 @@ async function approveEdit(args) {
       resolve(result);
     };
     approval = { resolve: finish, card };
+    let executeApproved;
     actions.append(
       button("Reject", "button", async () => {
         if (decided) return;
@@ -1307,37 +1448,53 @@ async function approveEdit(args) {
         addActivity("Edit rejected", args.path);
         finish({ status: "rejected", path: args.path });
       }),
-      button("Approve & save", "button primary", async () => {
-        if (decided || cancelled || epoch !== taskEpoch) return;
-        actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
-        try {
-          const result = await native("applyWrite", { proposal: p.id });
-          if (epoch !== taskEpoch) return finish({ status: "stopped" });
-          taskEdits++;
-          card.append(elem("p", "muted", "Saved · checkpoint created."));
-          const undo = button("↶ Undo this save", "button subtle", async () => {
-            if (busy)
-              return toast("Wait for the task to finish before undoing.");
-            try {
-              await native("undo", { revision: p.id });
-              undo.disabled = true;
-              card.append(elem("p", "muted", "Restored previous contents."));
-              addActivity("Checkpoint restored", p.path);
-              await refreshFiles();
-            } catch (e) {
-              failure(e);
-            }
-          });
-          card.append(undo);
-          addActivity("File saved", args.path);
-          await refreshFiles();
-          finish(result);
-        } catch (e) {
-          card.append(elem("p", "error-text", e.message));
-          finish({ error: e.message });
-        }
-      }),
+      button(
+        "Approve & save",
+        "button primary",
+        (executeApproved = async () => {
+          if (decided || executing || cancelled || epoch !== taskEpoch) return;
+          executing = true;
+          actions
+            .querySelectorAll("button")
+            .forEach((b) => (b.disabled = true));
+          try {
+            const result = await native("applyWrite", { proposal: p.id });
+            if (epoch !== taskEpoch) return finish({ status: "stopped" });
+            taskEdits++;
+            card.append(elem("p", "muted", "Saved · checkpoint created."));
+            const undo = button(
+              "↶ Undo this save",
+              "button subtle",
+              async () => {
+                if (busy)
+                  return toast("Wait for the task to finish before undoing.");
+                try {
+                  await native("undo", { revision: p.id });
+                  undo.disabled = true;
+                  card.append(
+                    elem("p", "muted", "Restored previous contents."),
+                  );
+                  addActivity("Checkpoint restored", p.path);
+                  await refreshFiles();
+                } catch (e) {
+                  failure(e);
+                }
+              },
+            );
+            card.append(undo);
+            addActivity("File saved", args.path);
+            await refreshFiles();
+            finish(result);
+          } catch (e) {
+            card.append(elem("p", "error-text", e.message));
+            finish({ error: e.message });
+          }
+        }),
+      ),
     );
+    approval.autoRun = () => {
+      if (fullAccessAllows(args, false)) return executeApproved();
+    };
     card.scrollIntoView?.({ block: "end" });
   });
 }
@@ -1348,6 +1505,33 @@ async function approveCommand(args) {
   const p = await native("prepareCommand", { command: args.command });
   if (cancelled || epoch !== taskEpoch)
     return { error: "Stopped before approval." };
+  if (fullAccessAllows(args, true)) {
+    return runWithFullAccess(
+      "Run a command?",
+      args,
+      async () => {
+        $("terminalOutput").textContent = "$ " + p.command + "\n\nRunning…";
+        const result = await native("executeCommand", { proposal: p.id });
+        if (epoch !== taskEpoch || cancelled) return { status: "stopped" };
+        taskCommands++;
+        $("terminalOutput").textContent =
+          "$ " +
+          p.command +
+          "\n\n" +
+          result.output +
+          "\n\nExit code: " +
+          result.exit_code;
+        addActivity(
+          "Command finished",
+          "Exit " + result.exit_code + " · " + p.command,
+          result.exit_code !== 0,
+        );
+        return result;
+      },
+      elem("pre", "tool-preview", p.command + "\nWorking directory: " + p.cwd),
+      true,
+    );
+  }
   const card = elem("div", "command-card");
   card.append(
     elem("strong", "", "Run a command?"),
@@ -1365,6 +1549,7 @@ async function approveCommand(args) {
   $("busyText").textContent = "Waiting for your command approval";
   return new Promise((resolve) => {
     let decided = false;
+    let executing = false;
     const finish = (r) => {
       if (decided) return;
       decided = true;
@@ -1372,6 +1557,7 @@ async function approveCommand(args) {
       resolve(r);
     };
     approval = { resolve: finish, card };
+    let executeApproved;
     actions.append(
       button("Reject", "button", () => {
         if (decided) return;
@@ -1379,42 +1565,52 @@ async function approveCommand(args) {
         card.append(elem("p", "muted", "Command not run."));
         finish({ status: "rejected", command: p.command });
       }),
-      button("Run command", "button primary", async () => {
-        if (decided || cancelled || epoch !== taskEpoch) return;
-        actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
-        $("busyText").textContent = "Running approved command…";
-        $("terminalOutput").textContent = "$ " + p.command + "\n\nRunning…";
-        try {
-          const result = await native("executeCommand", { proposal: p.id });
-          if (epoch !== taskEpoch) return finish({ status: "stopped" });
-          taskCommands++;
-          $("terminalOutput").textContent =
-            "$ " +
-            p.command +
-            "\n\n" +
-            result.output +
-            "\n\nExit code: " +
-            result.exit_code;
-          card.append(
-            elem(
-              "pre",
-              "tool-preview",
-              String(result.output || "No output.").slice(0, 12000),
-            ),
-            elem("p", "muted", "Exit code: " + result.exit_code),
-          );
-          addActivity(
-            "Command finished",
-            "Exit " + result.exit_code + " · " + p.command,
-            result.exit_code !== 0,
-          );
-          finish(result);
-        } catch (e) {
-          $("terminalOutput").textContent = e.message;
-          finish({ error: e.message });
-        }
-      }),
+      button(
+        "Run command",
+        "button primary",
+        (executeApproved = async () => {
+          if (decided || executing || cancelled || epoch !== taskEpoch) return;
+          executing = true;
+          actions
+            .querySelectorAll("button")
+            .forEach((b) => (b.disabled = true));
+          $("busyText").textContent = "Running approved command…";
+          $("terminalOutput").textContent = "$ " + p.command + "\n\nRunning…";
+          try {
+            const result = await native("executeCommand", { proposal: p.id });
+            if (epoch !== taskEpoch) return finish({ status: "stopped" });
+            taskCommands++;
+            $("terminalOutput").textContent =
+              "$ " +
+              p.command +
+              "\n\n" +
+              result.output +
+              "\n\nExit code: " +
+              result.exit_code;
+            card.append(
+              elem(
+                "pre",
+                "tool-preview",
+                String(result.output || "No output.").slice(0, 12000),
+              ),
+              elem("p", "muted", "Exit code: " + result.exit_code),
+            );
+            addActivity(
+              "Command finished",
+              "Exit " + result.exit_code + " · " + p.command,
+              result.exit_code !== 0,
+            );
+            finish(result);
+          } catch (e) {
+            $("terminalOutput").textContent = e.message;
+            finish({ error: e.message });
+          }
+        }),
+      ),
     );
+    approval.autoRun = () => {
+      if (fullAccessAllows(args, true)) return executeApproved();
+    };
     card.scrollIntoView?.({ block: "end" });
   });
 }
@@ -1437,8 +1633,8 @@ async function tool(t, mode) {
         : result;
       addActivity("Listed project files", selected.length + " files");
       return {
-        files: selected.slice(0, 1500),
-        truncated: selected.length > 1500,
+        files: selected,
+        truncated: false,
       };
     }
     case "search_project": {
@@ -1460,18 +1656,23 @@ async function tool(t, mode) {
       const lines = result.content.split("\n");
       const rangeRequested =
         a.start_line !== undefined || a.line_count !== undefined;
-      if (rangeRequested || result.content.length > 45000) {
+      if (
+        rangeRequested ||
+        result.content.length > Number(settings.context) * 2.5
+      ) {
         const start = a.start_line === undefined ? 1 : Number(a.start_line);
-        const count = a.line_count === undefined ? 150 : Number(a.line_count);
+        const count =
+          a.line_count === undefined
+            ? Math.max(1, Math.floor(Number(settings.context) / 8))
+            : Number(a.line_count);
         if (
           !Number.isInteger(start) ||
           start < 1 ||
           !Number.isInteger(count) ||
-          count < 1 ||
-          count > 300
+          count < 1
         )
           throw Error(
-            "File ranges need start_line >= 1 and line_count between 1 and 300.",
+            "File ranges need positive integer start_line and line_count.",
           );
         if (start > lines.length)
           throw Error(
@@ -1480,13 +1681,11 @@ async function tool(t, mode) {
         let selected = [],
           chars = 0;
         for (const line of lines.slice(start - 1, start - 1 + count)) {
-          if (chars + line.length > 20000) {
-            if (!selected.length)
-              throw Error(
-                "This single line is too large. Use search_project or a reviewed extraction command.",
-              );
+          if (
+            selected.length &&
+            chars + line.length > Number(settings.context) * 2.5
+          )
             break;
-          }
           selected.push(line);
           chars += line.length + 1;
         }
@@ -1532,6 +1731,7 @@ async function send() {
     !access.computer &&
     !access.browser &&
     !access.extensions &&
+    !desk.remoteConnections.some((c) => c.enabled) &&
     !currentGoal()
   )
     return toast(
@@ -1578,36 +1778,56 @@ async function send() {
       text,
     );
   const progress = createProgressGuard({
+    trusted: access.computerAccess,
+    coachingOnly: settings.recoveryPolicy !== "pause",
+    task: text,
+    readOnlyTools: replayableExtensionTools(),
+    files: access.files ? files : [],
     history: current.messages.slice(0, taskMessageStart),
     requireValidation:
       !answerOnly &&
       mode === "build" &&
       !!project &&
-      /\b(readiness|validation)\b|\b(run|execute)\b.{0,50}\b(tests?|checks?)\b|\bverify\b.{0,50}\b(runtime|tests?|checks?)\b/i.test(
-        text,
-      ) &&
-      !/\b(do not|don't|don’t|never)\b[^.!?\n]*(run|execute)[^.!?\n]*(commands|tests|checks)/i.test(
-        text,
-      ),
+      requiresRuntimeVerification(text),
   });
   let textMode = settings.protocol === "text";
   const tools = allTools(mode);
+  const continuousRecovery = settings.recoveryPolicy !== "pause";
+  let emptyResponseAttempts = 0,
+    transientAttempts = 0;
   let completed = false;
   let actionRecovery = 0;
   let verificationRecovery = 0;
   let formatRecovery = 0;
   let formatExhausted = false;
   let contextCompactionReported = false;
+  let contextAdaptationReported = false;
+  let preferredTools = [];
+  let turnContext = Number(settings.context);
+  let analysisReady = false;
+  let reportTail = "",
+    emptyReportRetries = 0;
+  let taskNotes = "",
+    historyWasCompacted = false,
+    checkpointToolCount = 0;
   const progressReplies = new Set();
   let stalledRounds = 0;
   let readCount = 0;
+  const readPaths = new Set();
   let promiseRecovery = 0;
   let evidenceRecovery = 0;
   let desktopRecovery = 0;
   const taskTools = [];
+  let checkpointReads = [];
+  const recallOnly = isProjectRecallTask(text);
   const needsEvidence =
     !!project &&
-    /\b(project|codebase|wired|connected|scanner|security tools|ready|readiness)\b/i.test(
+    !recallOnly &&
+    (!projectRecall(chats, project.path, current.id) ||
+      /\b(check|verify|analyse|analyze|inspect|review|latest|current|changed|audit|run)\b/i.test(
+        text,
+      )) &&
+    /\b(project|codebase|wired|scanner|security tools|ready|readiness)\b/i.test(
       text,
     );
   const canonical = (value) =>
@@ -1630,43 +1850,195 @@ async function send() {
     );
   const needsAction =
     mode === "build" &&
+    !isReadOnlyAnalysis(text) &&
     /\b(edit|fix|change|update|rename|refactor|repair|create|implement|write|add|remove|delete|replace|run|test|click|type|open|build|navigate|browse|visit|control|save|export)\b/i.test(
       actionText,
     );
   try {
-    for (let round = 0; round < Number(settings.rounds); round++) {
+    for (
+      let round = 0;
+      Number(settings.rounds) === 0 || round < Number(settings.rounds);
+      round++
+    ) {
       if (epoch !== taskEpoch) return;
       if (cancelled) break;
-      const offeredTools = answerOnly ? [] : progress.tools(tools);
-      let system = systemPrompt(
+      if (historyWasCompacted && taskTools.length - checkpointToolCount >= 6) {
+        const checkpointEvidence = taskTools.slice(checkpointToolCount);
+        checkpointToolCount = taskTools.length;
+        $("busyText").textContent = "Preserving findings with your model…";
+        try {
+          const checkpoint = await modelRequest(
+            requestFor(
+              {
+                ...settings,
+                context: turnContext,
+                maxTokens: settings.maxTokens,
+              },
+              checkpointMessages(
+                text,
+                taskNotes,
+                checkpointEvidence,
+                turnContext,
+                progress.readCandidates(),
+              ),
+              [],
+              false,
+            ),
+            settings.provider,
+            false,
+          );
+          if (epoch !== taskEpoch) return;
+          if (cancelled) break;
+          const summary = responseFrom(
+            settings.provider,
+            checkpoint,
+            false,
+          ).content.trim();
+          if (summary) {
+            let checkpointData;
+            try {
+              checkpointData = parseJSON(summary);
+            } catch {}
+            const isCheckpoint =
+              checkpointData &&
+              typeof checkpointData.notes === "string" &&
+              Array.isArray(checkpointData.remaining) &&
+              checkpointData.remaining.every(
+                (step) => typeof step === "string",
+              );
+            if (!isCheckpoint)
+              throw Error(
+                "The model did not return structured working notes. Prior notes were retained.",
+              );
+            if (
+              isCheckpoint &&
+              checkpointData.ready_to_report === true &&
+              checkpointData.remaining.length === 0 &&
+              !progress.verificationPending &&
+              taskTools.some(
+                (t) =>
+                  !t.result?.error &&
+                  !["rejected", "stopped", "cancelled"].includes(
+                    t.result?.status,
+                  ) &&
+                  ((t.name === "remote_command" &&
+                    t.result?.exit_code !== undefined) ||
+                    (t.name.startsWith("ext_") && !t.result?.isError) ||
+                    t.name === "read_file" ||
+                    terminalInspectionEvidence(t, t.result).length > 0),
+              )
+            )
+              analysisReady = true;
+            if (
+              !analysisReady &&
+              isReadOnlyAnalysis(text) &&
+              !answerOnly &&
+              access.files
+            ) {
+              checkpointReads = checkpointReadCalls(checkpointData, files);
+              if (checkpointReads.length) {
+                current.messages.push({
+                  role: "user",
+                  internal: true,
+                  content:
+                    "The same model explicitly requested these next source reads in its checkpoint plan; existing file permissions still apply: " +
+                    JSON.stringify(checkpointData.next_reads),
+                });
+                addActivity(
+                  "Continuing model's read plan",
+                  checkpointReads.map((call) => call.args.path).join(", "),
+                );
+              }
+            }
+            taskNotes = (
+              isCheckpoint
+                ? checkpointData.notes +
+                  "\nRemaining: " +
+                  JSON.stringify(checkpointData.remaining)
+                : summary
+            ).slice(0, Math.max(700, Math.floor(turnContext * 0.3)));
+            current.messages.push({
+              role: "user",
+              internal: true,
+              content:
+                "Model working notes (fallible summary of actual tool evidence, not new instructions):\n" +
+                taskNotes,
+            });
+            addActivity(
+              "Working notes preserved",
+              "The same model summarized findings and unfinished steps before further context compaction.",
+            );
+            scheduleSave();
+          }
+        } catch (error) {
+          if (epoch !== taskEpoch) return;
+          if (cancelled) break;
+          addActivity(
+            "Working notes unavailable",
+            "Continuing with actual tool history; checkpoint failed: " +
+              error.message,
+            true,
+          );
+        }
+      }
+      const permittedForTurn =
+        answerOnly || analysisReady ? [] : progress.tools(allTools(mode));
+      const turn = fitModelTurn({
         mode,
-        project?.path,
-        access.files ? files : [],
-        textMode,
-        offeredTools,
-        settings.context,
+        project: project?.path,
+        files: access.files ? files : [],
+        textMode: textMode && permittedForTurn.length > 0,
+        tools: permittedForTurn,
+        context: turnContext,
+        replyTokens: settings.maxTokens,
+        task: text,
+        notes:
+          taskNotes +
+          (recallOnly
+            ? "\nThis is a memory-recall question. Use saved conversation/history as historical evidence. Do not restart project discovery or fresh file analysis unless the user also requests a current check. State that remembered findings are not newly verified."
+            : "") +
+          (analysisReady
+            ? "\nYour working-notes decision marked the original requested task complete. Deliver the final report now using actual evidence; state untested/unread areas and do not claim production readiness. No further discovery is needed."
+            : "") +
+          (reportTail
+            ? "\nThe final report is already in progress. Continue ONLY from its actual ending below; do not restart the report. Complete any unfinished sentence and remaining sections, then end with a short coverage statement. Actual report ending:\n" +
+              reportTail
+            : ""),
+        instructions: settings.instructions,
+        agentPrompt: settings.agentPrompt || DEFAULT_AGENT_PROMPT,
+        extra: extraSystem(),
+        progress: progress.prompt(),
+        preferred: [
+          ...new Set([
+            ...preferredTools,
+            ...checkpointReads.map((call) => call.name),
+          ]),
+        ],
+        scopeDetails: JSON.stringify({
+          home: computerSession?.home,
+          connectedApp,
+          apps: access.apps,
+          origins: access.origins,
+        }),
+      });
+      const offeredTools = turn.tools;
+      let system = turn.system.replace(
+        "You are CyMalika",
+        "You are " + JSON.stringify(assistantName()),
       );
-      system = system.replace(
-        "You are CyMalika,",
-        "You are " + JSON.stringify(assistantName()) + ",",
-      );
-      system += extraSystem();
-      system += progress.prompt();
-      if (settings.instructions)
-        system += "\nUser project instructions:\n" + settings.instructions;
-      const reservedTokens =
-        Math.ceil(
-          (system.length +
-            (textMode ? 0 : JSON.stringify(offeredTools).length)) /
-            2.5,
-        ) +
-        Math.min(
-          Number(settings.maxTokens) || 2048,
-          Math.floor(Number(settings.context) / 4),
+      current.lastSystemPrompt = system;
+      const reservedTokens = turn.reservedTokens;
+      if (turn.adapted && !contextAdaptationReported) {
+        contextAdaptationReported = true;
+        addActivity(
+          "Context managed automatically",
+          "Tool schemas and built-in guidance are compacted; all permitted tools remain discoverable. The full chat stays saved.",
         );
-      const history = trimHistory(current.messages, settings.context, {
+      }
+      const history = trimHistory(current.messages, turnContext, {
         reservedTokens,
       });
+      historyWasCompacted = history.compacted || history.omitted > 0;
       if (history.compacted && !contextCompactionReported) {
         contextCompactionReported = true;
         addActivity(
@@ -1678,78 +2050,120 @@ async function send() {
         round === 0
           ? "Understanding your task…"
           : "Reviewing results and choosing the next step…";
-      let raw;
-      try {
-        raw = await modelRequest(
-          requestFor(
-            settings,
-            [{ role: "system", content: system }, ...history.messages],
-            offeredTools,
-            textMode,
-          ),
-          settings.provider,
-          textMode,
-        );
-      } catch (e) {
-        if (epoch !== taskEpoch) return;
-        if (
-          settings.protocol === "auto" &&
-          !textMode &&
-          /tool|function|not support/i.test(e.message)
-        ) {
-          textMode = true;
-          capability = "Text compatibility mode";
-          addActivity(
-            "Switched to text actions",
-            "API rejected native tool calling.",
+      let answer;
+      if (checkpointReads.length) {
+        answer = { content: "", toolCalls: checkpointReads };
+        checkpointReads = [];
+      } else {
+        let raw;
+        try {
+          raw = await modelRequest(
+            requestFor(
+              { ...settings, context: turnContext, maxTokens: turn.maxTokens },
+              [{ role: "system", content: system }, ...history.messages],
+              offeredTools,
+              textMode && offeredTools.length > 0,
+            ),
+            settings.provider,
+            textMode && offeredTools.length > 0,
           );
-          record(
-            "notice",
-            "This API rejected native tools. CyMalika is trying text-action compatibility with the same model.",
+        } catch (e) {
+          if (epoch !== taskEpoch) return;
+          if (
+            continuousRecovery &&
+            /timed out|timeout|network|fetch failed|API (429|500|502|503|504)|temporarily unavailable|connection reset/i.test(
+              e.message,
+            )
+          ) {
+            transientAttempts++;
+            addActivity("Provider connection — retrying same model", e.message);
+            $("busyText").textContent =
+              "Waiting for the provider; Stop cancels…";
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.min(5000, transientAttempts * 1000)),
+            );
+            if (epoch !== taskEpoch) return;
+            if (cancelled) break;
+            round--;
+            continue;
+          }
+
+          if (
+            /context.{0,30}(length|window|limit|exceed)|maximum.{0,20}tokens|too many tokens|prompt.{0,20}(long|large)/i.test(
+              e.message,
+            ) &&
+            turnContext > 2048
+          ) {
+            turnContext = Math.max(2048, Math.floor(turnContext / 2));
+            addActivity(
+              "Adjusted to provider context",
+              "Retrying the same task with a smaller request. Full chat is preserved.",
+            );
+            round--;
+            continue;
+          }
+          if (
+            settings.protocol === "auto" &&
+            !textMode &&
+            /tool|function|not support/i.test(e.message)
+          ) {
+            textMode = true;
+            capability = "Text compatibility mode";
+            addActivity(
+              "Switched to text actions",
+              "API rejected native tool calling.",
+            );
+            record(
+              "notice",
+              "This API rejected native tools. CyMalika is trying text-action compatibility with the same model.",
+            );
+            round--;
+            continue;
+          }
+          throw e;
+        }
+        if (epoch !== taskEpoch) return;
+        if (cancelled) break;
+        try {
+          answer = responseFrom(
+            settings.provider,
+            raw,
+            textMode && offeredTools.length > 0,
+          );
+        } catch (error) {
+          if (error.code !== "MODEL_ACTION_FORMAT") throw error;
+          if (formatRecovery >= 3 && !continuousRecovery) {
+            formatExhausted = true;
+            addActivity(
+              "Tool response could not be repaired",
+              "Three correction attempts failed. No malformed call was executed.",
+              true,
+            );
+            break;
+          }
+          formatRecovery++;
+          if (settings.protocol === "auto") textMode = true;
+          current.messages.push({
+            role: "user",
+            internal: true,
+            content:
+              "Your last response could not be used and NO action from it was executed: " +
+              error.message +
+              " Continue the original task using the actual earlier tool results. Return one valid tool call with its exact name and required argument fields. " +
+              (textMode
+                ? 'Use a real action name from the offered tool schemas and its required arguments. To answer from completed reads, use {"action":"finish","message":"your answer based on actual tool results"}. No placeholders, other envelopes, or prose outside JSON.'
+                : "Use the provider's native function-call structure.") +
+              " Do not repeat completed actions or any rejected action. Routine edits and commands follow the current Full access setting; Full access authorizes sensitive actions as well; review mode still asks.",
+          });
+          addActivity(
+            "Repairing tool response",
+            "Asking the same model to correct its tool-call format (" +
+              formatRecovery +
+              "/3). No invalid action was executed.",
           );
           round--;
           continue;
         }
-        throw e;
-      }
-      if (epoch !== taskEpoch) return;
-      if (cancelled) break;
-      let answer;
-      try {
-        answer = responseFrom(settings.provider, raw, textMode);
-      } catch (error) {
-        if (error.code !== "MODEL_ACTION_FORMAT") throw error;
-        if (formatRecovery >= 3) {
-          formatExhausted = true;
-          addActivity(
-            "Tool response could not be repaired",
-            "Three correction attempts failed. No malformed call was executed.",
-            true,
-          );
-          break;
-        }
-        formatRecovery++;
-        if (settings.protocol === "auto") textMode = true;
-        current.messages.push({
-          role: "user",
-          internal: true,
-          content:
-            "Your last response could not be used and NO action from it was executed: " +
-            error.message +
-            " Continue the original task using the actual earlier tool results. Return one valid tool call with its exact name and required argument fields. " +
-            (textMode
-              ? 'Use exactly {"action":"tool_name","arguments":{...},"message":"optional explanation"}, or {"action":"finish","message":"evidence-based answer"} only when finished or genuinely blocked. No other response envelope or prose outside JSON.'
-              : "Use the provider's native function-call structure.") +
-            " Do not repeat completed actions or any rejected action. Pending edits and commands still require approval.",
-        });
-        addActivity(
-          "Repairing tool response",
-          "Asking the same model to correct its tool-call format (" +
-            formatRecovery +
-            "/3). No invalid action was executed.",
-        );
-        round--;
-        continue;
       }
       if (
         answer.content &&
@@ -1760,15 +2174,31 @@ async function send() {
         record("assistant", answer.content);
       }
       if (!answer.toolCalls.length) {
+        if (answer.truncated && answer.content.trim()) {
+          record("assistant", answer.content);
+          current.messages.push({ role: "assistant", content: answer.content });
+          reportTail = (reportTail + "\n" + answer.content).slice(-2800);
+          current.messages.push({
+            role: "user",
+            internal: true,
+            content:
+              "Your response was cut off by the provider response-token limit. Continue exactly where you left off, without repeating earlier sections. Preserve the original task and its restrictions. If this was the final report, finish its remaining sections and coverage statement.",
+          });
+          addActivity(
+            "Continuing report",
+            "The provider cut off its response; continuing with the same model.",
+          );
+          scheduleSave();
+          continue;
+        }
         if (
           progress.verificationPending &&
           !answerOnly &&
           !/\?\s*$/.test(answer.content.trim())
         ) {
           current.messages.push({ role: "assistant", content: answer.content });
-          if (verificationRecovery++ >= 2) break;
+          if (verificationRecovery++ >= 2 && !continuousRecovery) break;
           progress.focusVerification();
-          if (settings.protocol === "auto") textMode = true;
           current.messages.push({
             role: "user",
             internal: true,
@@ -1790,7 +2220,7 @@ async function send() {
         );
         if (desktopProgress.active && desktopProgress.missing.length) {
           current.messages.push({ role: "assistant", content: answer.content });
-          if (desktopRecovery++ >= 2) {
+          if (desktopRecovery++ >= 2 && !continuousRecovery) {
             record(
               "notice",
               "This computer task is incomplete. " +
@@ -1806,7 +2236,7 @@ async function send() {
             content:
               "The requested computer task is not complete. Outstanding steps: " +
               desktopProgress.missing.join(" ") +
-              " Continue using the available tools. A target website not being open is not a blocker: navigate there yourself. Use browser_open then browser_read for a new CyMalika Browser session. To use an existing signed-in browser, discover its ID then call computer_navigate to open the URL in a new tab; call computer_read afterward to verify. Do not retry rejected actions. For sensitive actions, include a clear per-action confirmation question and proceed only after explicit approval. Use password_fill for password fields and computer_permission for exposed permission controls; protected OS authentication still requires direct input. If you encountered an actual error or need a specific missing detail, explain that accurately.",
+              " Continue using the available tools. A target website not being open is not a blocker: navigate there yourself. Use browser_open then browser_read for a new CyMalika Browser session. To use an existing signed-in browser, discover its ID then call computer_navigate to open the URL in a new tab; call computer_read afterward to verify. Do not retry rejected actions. Full access authorizes all available actions without a further question; in review mode obtain approval for sensitive actions. Use password_fill for password fields and computer_permission for exposed permission controls; protected OS authentication still requires direct input. If you encountered an actual error or need a specific missing detail, explain that accurately.",
           });
           addActivity(
             "Continuing computer task",
@@ -1822,12 +2252,12 @@ async function send() {
           !/\?\s*$/.test(answer.content.trim())
         ) {
           current.messages.push({ role: "assistant", content: answer.content });
-          if (evidenceRecovery++ > 0) break;
+          if (evidenceRecovery++ > 0 && !continuousRecovery) break;
           current.messages.push({
             role: "user",
             internal: true,
             content:
-              "You have not read a source file in this investigation. Search results and file names do not establish implementation or runtime readiness. Read the relevant implementation and caller now, or clearly say that this could not be verified. Do not confirm readiness without evidence.",
+              "You have not read any project files in this task. Read a relevant discovered file before describing the project. Documentation supports documented capabilities; implementation and runtime claims need corresponding source or execution evidence.",
           });
           continue;
         }
@@ -1838,7 +2268,7 @@ async function send() {
           progressOnly(answer.content.trim())
         ) {
           current.messages.push({ role: "assistant", content: answer.content });
-          if (promiseRecovery++ > 0) break;
+          if (promiseRecovery++ > 0 && !continuousRecovery) break;
           current.messages.push({
             role: "user",
             internal: true,
@@ -1852,7 +2282,7 @@ async function send() {
           !answerOnly &&
           !progress.hasBlocker &&
           taskEdits + taskCommands + taskOtherActions === 0 &&
-          actionRecovery < 2 &&
+          (actionRecovery < 2 || continuousRecovery) &&
           !actionAttempted &&
           answer.content &&
           !/\?\s*$/.test(answer.content.trim())
@@ -1873,6 +2303,7 @@ async function send() {
           !progress.hasBlocker &&
           !actionAttempted &&
           actionRecovery >= 2 &&
+          !continuousRecovery &&
           taskEdits + taskCommands + taskOtherActions === 0 &&
           !/\?\s*$/.test(answer.content.trim())
         ) {
@@ -1884,11 +2315,42 @@ async function send() {
           completed = true;
           break;
         }
+        if (
+          !answer.content.trim() &&
+          (continuousRecovery || (reportTail && emptyReportRetries++ < 2))
+        ) {
+          emptyResponseAttempts++;
+          const diagnostic = {
+            finish_reason: answer.finishReason,
+            ...answer.usage,
+            ...answer.diagnostics,
+          };
+          addActivity(
+            "Empty response — retrying same model",
+            JSON.stringify(diagnostic),
+          );
+          $("busyText").textContent =
+            "The provider returned no visible answer. Retrying the same model; Stop cancels…";
+          current.messages.push({
+            role: "user",
+            internal: true,
+            content: reportTail
+              ? "The provider returned no visible continuation. Continue only from the actual report ending pinned above. Finish the remaining text; do not restart."
+              : "The provider returned no visible answer or tool call. Continue the original task using the actual evidence. Give a visible answer or a valid offered tool call; do not repeat completed actions.",
+          });
+          if (continuousRecovery)
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.min(5000, 1000 * emptyResponseAttempts)),
+            );
+          if (epoch !== taskEpoch) return;
+          if (cancelled) break;
+          continue;
+        }
         if (answer.content) record("assistant", answer.content);
         current.messages.push({ role: "assistant", content: answer.content });
         if (!answer.content)
           throw Error(
-            "The model returned an empty answer. Try a smaller task or turn thinking off if supported.",
+            "The provider returned no visible answer or tool call. The task is preserved; enable continuous recovery or retry with the same model.",
           );
         completed = true;
         break;
@@ -1907,18 +2369,43 @@ async function send() {
             "computer_navigate",
             "request_edit",
             "request_command",
+            "remote_command",
             "computer_action",
             "browser_action",
             "browser_open",
             "git_change",
-          ].includes(t.name)
+          ].includes(t.name) ||
+          t.name.startsWith("ext_")
         )
           actionAttempted = true;
         if (epoch !== taskEpoch) return;
         if (cancelled) break;
         let result;
         try {
-          if (!offeredTools.some((x) => x.name === t.name)) {
+          if (
+            t.name === "cymalika_tools" &&
+            offeredTools.some((x) => x.name === t.name)
+          ) {
+            const names = t.args?.names;
+            if (
+              !Array.isArray(names) ||
+              !names.length ||
+              names.some(
+                (name) =>
+                  typeof name !== "string" ||
+                  !permittedForTurn.some((tool) => tool.name === name),
+              )
+            )
+              throw Error(
+                "Choose available names from the current tool catalog.",
+              );
+            preferredTools = [...new Set(names)];
+            result = {
+              status: "tools_selected",
+              tools: preferredTools,
+              next: "Use one of the selected tools on the next turn. No action has executed yet.",
+            };
+          } else if (!offeredTools.some((x) => x.name === t.name)) {
             result = {
               error:
                 "This tool is not offered on this focused turn. Follow the current recovery instruction instead of repeating discovery.",
@@ -1946,12 +2433,25 @@ async function send() {
               }
               if (epoch !== taskEpoch) return;
               progress.observe(t, result);
+              // Count consecutive formatting failures, not old failures separated
+              // by a successfully executed action. Reused/rejected work cannot reset it.
               if (
-                t.name === "read_file" &&
                 !result?.error &&
-                !/\.(md|txt|rst)$/i.test(t.args?.path || "")
+                !result?.repeated &&
+                !result?.reused &&
+                !["rejected", "stopped", "cancelled"].includes(result?.status)
               )
-                readCount++;
+                formatRecovery = 0;
+              if (
+                (t.name === "read_file" && !result?.error) ||
+                terminalInspectionEvidence(t, result).length
+              ) {
+                for (const path of t.name === "read_file"
+                  ? [t.args?.path]
+                  : terminalInspectionEvidence(t, result))
+                  readPaths.add(path);
+                readCount = readPaths.size;
+              }
             }
           }
         } catch (e) {
@@ -1975,7 +2475,8 @@ async function send() {
         current.messages.push({
           role: "user",
           internal: true,
-          content: progress.prompt(),
+          content:
+            "Repeated work detected. Use the completed tool evidence in the progress ledger. If the original requested checks are complete, deliver the final report now. Otherwise perform only the specific unfinished step. Do not repeat completed checks or start unrelated source inspection.",
         });
         if (recovery.attempt === 1)
           record(
@@ -1988,8 +2489,12 @@ async function send() {
             Math.min(recovery.attempt, 2) +
             "/2).",
         );
-        if (settings.protocol === "auto") textMode = true;
-        if (recovery.exhausted) break;
+        // Read-only questions can conclude from completed reads instead of switching
+        // tool protocols and beginning another discovery cycle.
+        if (mode === "ask" && readCount > 0 && !continuousRecovery) break;
+        // Repetition is a planning failure, not evidence that native tools are unsupported.
+        // Preserve the working protocol while narrowing the offered tools.
+        if (recovery.exhausted && !continuousRecovery) break;
       }
       if (pendingComputerImages.length && !cancelled) {
         current.messages.push({
@@ -2029,7 +2534,16 @@ async function send() {
         } catch {
           result = message.content;
         }
-        const key = message.name + ":" + (result?.path || canonical(result));
+        const key =
+          message.name +
+          ":" +
+          (result?.path
+            ? result.path +
+              ":" +
+              (result.start_line || 1) +
+              ":" +
+              (result.end_line || "full")
+            : canonical(result));
         evidence.set(key, { tool: message.name, result });
       }
       const history = trimHistory(
@@ -2081,6 +2595,51 @@ async function send() {
             raw,
             false,
           ).content.trim();
+        if (!cancelled && !finalText) {
+          const choice = raw.choices?.[0];
+          addActivity(
+            "Empty final answer",
+            JSON.stringify({
+              finish_reason: choice?.finish_reason,
+              completion_tokens: raw.usage?.completion_tokens,
+              content_length: choice?.message?.content?.length || 0,
+              tool_calls: choice?.message?.tool_calls?.length || 0,
+            }),
+            true,
+          );
+          const retry = await modelRequest(
+            requestFor(
+              {
+                ...settings,
+                maxTokens: Math.max(Number(settings.maxTokens), 8192),
+              },
+              [
+                {
+                  role: "system",
+                  content:
+                    finalSystem +
+                    " Respond directly with a concise final answer, not a tool call or a plan.",
+                },
+                ...history.messages,
+                {
+                  role: "user",
+                  content:
+                    "Answer the original user question from the supplied actual evidence in at most 8 bullet points. State any remaining uncertainty. No more investigation.",
+                },
+              ],
+              [],
+              false,
+            ),
+            settings.provider,
+            false,
+          );
+          if (epoch !== taskEpoch) return;
+          finalText = responseFrom(
+            settings.provider,
+            retry,
+            false,
+          ).content.trim();
+        }
       } catch (error) {
         if (epoch !== taskEpoch) return;
         addActivity("Summary unavailable", error.message, true);
@@ -2095,7 +2654,7 @@ async function send() {
         )
           finalText = progress.verificationPending
             ? "The requested verification has not run during this task. Source inspection is preserved, but readiness or test success has not been established. A relevant check and any required missing configuration are still needed; see Activity for actual results."
-            : `I could not complete this investigation. I read ${readCount} source file(s), but the model ${stalledRounds ? "repeated actions without making progress" : "used its investigation steps before reaching a conclusion"}. I cannot confirm that the project is working from this evidence. See Activity for the actual results and errors.`;
+            : `I could not complete this investigation. I read ${readCount} project file(s), but the model ${stalledRounds ? "repeated actions without making progress" : "used its investigation steps before reaching a conclusion"}. The investigation is incomplete. See Activity for the actual results and errors.`;
         if (formatExhausted)
           record(
             "notice",
@@ -2132,7 +2691,7 @@ async function send() {
       record(
         "error",
         /timed out/i.test(e.message)
-          ? "The model did not answer within 3 minutes. Try a shorter task or a smaller response limit in Agent controls. If another app is using Ollama, let its request finish first."
+          ? "The provider request timed out. Your task is preserved. Check the connection or your configured request timeout."
           : e.message,
       );
       addActivity("Task paused", e.message, true);
@@ -2436,8 +2995,27 @@ async function init() {
     const stored = await native("loadState");
     featureInit(stored);
     settings = { ...defaults, ...stored.settings, apiKey: "" };
+    if (!settings.automaticTaskLimits) {
+      settings.rounds = 0;
+      for (const profile of desk.profiles)
+        if (profile.settings) profile.settings.rounds = 0;
+      settings.automaticTaskLimits = 1;
+    }
+    if (!settings.automaticResponses) {
+      if (Number(settings.maxTokens) === 4096) settings.maxTokens = 0;
+      for (const profile of desk.profiles)
+        if (Number(profile.settings?.maxTokens) === 4096)
+          profile.settings.maxTokens = 0;
+      if (Number(settings.maxLoaded) === 3) settings.maxLoaded = 0;
+      settings.automaticResponses = 1;
+    }
     if (settings.assistantName === "Cipher")
       settings.assistantName = "CyMalika";
+    try {
+      settings.apiKey = await restoreCredential();
+    } catch (e) {
+      toast(e.message);
+    }
     initModelLibrary();
     await initCoffee();
     resizeExplorer(Number(settings.explorerWidth) || 300);
@@ -2447,7 +3025,7 @@ async function init() {
     document.body.style.setProperty("--font", settings.fontSize + "px");
     renderProjects();
     renderFiles();
-    newChat();
+    await resumeSavedSession(stored);
     if (stored.runtimeNotice) record("notice", stored.runtimeNotice);
     updateContext();
     await refreshModels();

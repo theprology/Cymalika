@@ -11,3 +11,6 @@ node_modules/
 coverage/
 __pycache__/
 *.pyc
+
+# Local diagnostics and release working files
+/work/

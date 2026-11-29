@@ -51,7 +51,7 @@ For engines started by CyMalika, **Maximum loaded models** is set before startin
 
 The **Installed models** tab lists models reported by the active non-Ollama API. Loading, unloading, downloading and GPU scheduling for those models remain with their runtime. Ollama’s own installed shelf retains its local controls. Anthropic configurations remain available through **Advanced connection settings**.
 
-API keys are session-only and associated with provider/endpoint. Editing the connection URL or choosing another runtime clears the new-connection key field. Keys are not included in saved profiles, chat exports or model downloads. Saving a profile does not switch the selected model, assistant name, theme or project. Remote APIs receive context only when you use them for a task.
+On macOS, API keys are saved in macOS Keychain and restored for the matching provider/endpoint. Clear the key in Settings and save to forget it. On Windows/Linux keys remain session-only. Editing the connection URL or choosing another runtime clears the new-connection key field. Keys are not included in saved profiles, chat exports or model downloads. Saving a profile does not switch the selected model, assistant name, theme or project. Remote APIs receive context only when you use them for a task.
 
 ## Name your assistant
 

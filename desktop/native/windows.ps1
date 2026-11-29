@@ -74,7 +74,7 @@ public static class CyMalikaWindow {
                 $node = $queue.Dequeue(); $visited++
                 $current = Element-Locator $node
                 if ($current.runtime -eq $locator.runtime -and $current.name -eq $locator.name -and $current.role -eq $locator.role) {
-                    if (($node.Current.IsPassword -and $request.operation -ne 'fill_password') -or $node.Current.ProcessId -ne $app.pid) { throw 'Secure or unrelated element.' }
+                    if (($node.Current.IsPassword -and $request.operation -ne 'fill_password' -and -not $request.trusted) -or $node.Current.ProcessId -ne $app.pid) { throw 'Secure or unrelated element.' }
                     return $node
                 }
                 $child = $walker.GetFirstChild($node)
