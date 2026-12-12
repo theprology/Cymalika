@@ -6,6 +6,7 @@ class Browser {
     this.parent = parent;
     this.window = null;
     this.snapshot = "";
+    this.navigationError = null;
     this.secrets = new Set();
     this.pendingPermissions = new Map();
     this.permissionGrants = new Set();
@@ -97,8 +98,38 @@ class Browser {
         if (isMainFrame !== false) this.denyPermissions();
         this.snapshot = "";
       });
+      wc.on("did-start-loading", () => {
+        this.navigationError = null;
+        win.setTitle?.("CyMalika Browser — Loading website…");
+        win.setProgressBar?.(2);
+      });
+      wc.on("did-finish-load", () => {
+        win.setTitle?.("CyMalika Browser — " + new URL(wc.getURL()).hostname);
+        win.setProgressBar?.(-1);
+      });
+      wc.on("did-fail-load", (_event, code, description, _url, isMainFrame) => {
+        if (code === -3 || isMainFrame === false) return;
+        this.snapshot = "";
+        this.navigationError =
+          "This page could not open: " +
+          description +
+          ". Try opening it again.";
+        win.setTitle?.("CyMalika Browser — Page could not open");
+        win.setProgressBar?.(-1);
+      });
+      wc.on("render-process-gone", () => {
+        this.snapshot = "";
+        this.navigationError =
+          "This page stopped responding. Open the website again.";
+        win.setTitle?.("CyMalika Browser — Page stopped responding");
+        win.setProgressBar?.(-1);
+      });
       wc.on("will-attach-webview", (event) => event.preventDefault());
     }
+    this.navigationError = null;
+    this.window.setTitle?.(
+      "CyMalika Browser — Loading " + new URL(url).hostname + "…",
+    );
     await this.window.loadURL(url);
     this.window.show();
     return { url: this.window.webContents.getURL() };
@@ -110,7 +141,12 @@ class Browser {
     return this.window.webContents;
   }
   async read() {
+    if (this.navigationError) throw Error(this.navigationError);
     const wc = this.page();
+    if (wc.isLoadingMainFrame?.())
+      throw Error(
+        "The website is still loading. Read it again after loading finishes.",
+      );
     this.snapshot = randomUUID();
     const data = await wc.executeJavaScript(
       `(()=>{const nodes=[...document.querySelectorAll('button,a,input,textarea,select,[role="button"]')].filter(e=>e.getClientRects().length).slice(0,100);window.__cymalikaBrowserElements=nodes;const secrets=[...document.querySelectorAll('input[type=password]')].map(e=>e.value).filter(Boolean);const redact=s=>secrets.reduce((v,p)=>v.split(p).join('[redacted]'),String(s));return {url:location.href,title:document.title,text:redact(document.body.innerText).slice(0,12000),elements:nodes.map((e,i)=>({id:String(i),role:e.tagName.toLowerCase(),label:redact(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||'').slice(0,200),secure:e.type==='password',filled:e.type==='password'?!!e.value:undefined,value:e.type==='password'?'[redacted]':String(e.value||'').slice(0,500)}))}})()`,

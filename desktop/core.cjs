@@ -128,6 +128,106 @@ class Workspace {
     const content = decoder.decode(await fs.readFile(p));
     return { path: relative, content, hash: hash(content) };
   }
+  async credentialLocations(query) {
+    this.require("files");
+    if (!this.root || !/^[A-Za-z0-9_.-]{2,80}$/.test(query))
+      throw Error(
+        "Open a project and provide a service name, such as hackerone.",
+      );
+    const root = this.root,
+      epoch = this.epoch,
+      rows = [];
+    const fields = [
+      "token",
+      "identifier",
+      "username",
+      "api_key",
+      "apiKey",
+      "access_token",
+      "secret",
+      "password",
+      "client_id",
+      "client_secret",
+    ];
+    const skip = new Set([
+      ".git",
+      "node_modules",
+      ".venv",
+      "venv",
+      "__pycache__",
+    ]);
+    const walk = async (folder) => {
+      let entries;
+      try {
+        entries = await fs.readdir(folder, { withFileTypes: true });
+      } catch (e) {
+        if (e.code === "ENOENT") return;
+        throw e;
+      }
+      for (const entry of entries) {
+        if (this.root !== root || this.epoch !== epoch)
+          throw Error("Credential discovery cancelled.");
+        if (entry.isSymbolicLink() || skip.has(entry.name)) continue;
+        const file = path.join(folder, entry.name),
+          relative = path.relative(root, file).split(path.sep).join("/");
+        if (entry.isDirectory()) {
+          await walk(file);
+          continue;
+        }
+        if (
+          !entry.isFile() ||
+          !relative.toLowerCase().includes(query.toLowerCase()) ||
+          (!/\.(json|env|toml|yaml|yml|ini)$/i.test(entry.name) &&
+            !entry.name.startsWith(".env"))
+        )
+          continue;
+        const resolved = await fs.realpath(file);
+        if (!inside(root, resolved)) continue;
+        const info = await fs.stat(file);
+        let present = [];
+        if (/\.json$/i.test(entry.name) && info.size <= 65536) {
+          try {
+            const value = JSON.parse(await fs.readFile(file, "utf8"));
+            if (value && typeof value === "object")
+              present = fields
+                .filter(
+                  (k) => typeof value[k] === "string" && value[k].length > 0,
+                )
+                .sort();
+          } catch {}
+        }
+        rows.push({
+          path: relative,
+          bytes: info.size,
+          credential_fields_present: present,
+          secret_values_returned: false,
+        });
+      }
+    };
+    for (const name of [
+      ".local",
+      ".config",
+      ".secrets",
+      "config",
+      "credentials",
+      "secrets",
+    ]) {
+      const folder = path.join(root, name);
+      try {
+        const stat = await fs.lstat(folder);
+        if (!stat.isSymbolicLink() && stat.isDirectory()) await walk(folder);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    }
+    if (this.root !== root || this.epoch !== epoch)
+      throw Error("Credential discovery cancelled.");
+    return rows.sort(
+      (a, b) =>
+        b.credential_fields_present.length -
+          a.credential_fields_present.length || a.path.localeCompare(b.path),
+    );
+  }
   async files(extra = []) {
     if (!this.root) throw Error("Open a project first.");
     const skips = new Set([
@@ -194,8 +294,19 @@ class Workspace {
         continue;
       }
       for (const [i, line] of r.content.split("\n").entries()) {
-        if (line.toLowerCase().includes(query.toLowerCase()))
-          hits.push({ path: p, line: i + 1, text: line });
+        if (line.toLowerCase().includes(query.toLowerCase())) {
+          const at = line.toLowerCase().indexOf(query.toLowerCase());
+          const start = Math.max(0, at - 120),
+            end = Math.min(line.length, at + query.length + 240);
+          hits.push({
+            path: p,
+            line: i + 1,
+            text: line.slice(start, end),
+            text_start_column: start + 1,
+            text_truncated: start > 0 || end < line.length,
+            line_characters: line.length,
+          });
+        }
       }
     }
     return hits;

@@ -524,6 +524,11 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
   let policy: AccessPolicy
   var window: NSWindow?
   var view: WKWebView?
+  var statusLabel: NSTextField?
+  var pageNotice: NSTextField?
+  var requestedURL: URL?
+  var navigationError: String?
+  var httpStatus = 0
   var elements: [String: String] = [:]
   var snapshotID = ""
   var secrets: Set<String> = []
@@ -540,6 +545,10 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
     window?.close()
     view = nil
     window = nil
+    statusLabel = nil
+    pageNotice = nil
+    requestedURL = nil
+    navigationError = nil
   }
   func open(_ raw: String) throws -> [String: Any] {
     try policy.require("browser")
@@ -557,7 +566,28 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
         defer: false)
       win.tabbingMode = .disallowed
       win.title = "CyMalika Browser"
-      win.contentView = w
+      let container = NSView(frame: NSRect(x: 0, y: 0, width: 1100, height: 760))
+      w.frame = NSRect(x: 0, y: 34, width: 1100, height: 726)
+      w.autoresizingMask = [.width, .height]
+      container.addSubview(w)
+      let status = NSTextField(labelWithString: "")
+      status.frame = NSRect(x: 14, y: 8, width: 1072, height: 20)
+      status.autoresizingMask = [.width]
+      status.lineBreakMode = .byTruncatingTail
+      status.font = .systemFont(ofSize: 12)
+      container.addSubview(status)
+      statusLabel = status
+      let notice = NSTextField(wrappingLabelWithString: "")
+      notice.frame = NSRect(x: 40, y: 350, width: 1020, height: 100)
+      notice.autoresizingMask = [.width, .minYMargin, .maxYMargin]
+      notice.alignment = .center
+      notice.font = .systemFont(ofSize: 18, weight: .medium)
+      notice.textColor = .labelColor
+      notice.drawsBackground = true
+      notice.backgroundColor = .windowBackgroundColor
+      container.addSubview(notice)
+      pageNotice = notice
+      win.contentView = container
       win.isReleasedWhenClosed = false
       let toolbar = NSToolbar(identifier: "CyMalikaBrowserToolbar")
       toolbar.delegate = self
@@ -566,6 +596,10 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
       window = win
     }
     snapshotID = ""
+    requestedURL = u
+    navigationError = nil
+    httpStatus = 0
+    showPageState("Loading " + (u.host ?? "website") + "…", notice: true)
     window?.makeKeyAndOrderFront(nil)
     view?.load(URLRequest(url: u))
     return [
@@ -578,9 +612,59 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
     pendingPermissions.removeAll()
     for request in requests { request.decide(.deny) }
   }
+  func showPageState(_ text: String, notice: Bool) {
+    statusLabel?.stringValue = text
+    pageNotice?.stringValue = text
+    pageNotice?.isHidden = !notice
+  }
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     snapshotID = ""
+    navigationError = nil
+    httpStatus = 0
     denyPermissions()
+    showPageState("Loading " + (webView.url?.host ?? requestedURL?.host ?? "website") + "…", notice: true)
+  }
+  func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    pageNotice?.isHidden = true
+  }
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    if let navigationError { showPageState(navigationError, notice: true); return }
+    navigationError = nil
+    showPageState(httpStatus >= 400 ? "Website returned HTTP \(httpStatus)." : "Loaded " + (webView.url?.host ?? "website"), notice: false)
+  }
+  func navigationFailed(_ error: Error) {
+    guard (error as NSError).code != NSURLErrorCancelled else { return }
+    snapshotID = ""
+    navigationError = navigationError ?? ("This page could not open: " + error.localizedDescription + " Use Reload to try again.")
+    showPageState(navigationError!, notice: true)
+  }
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { navigationFailed(error) }
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { navigationFailed(error) }
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    snapshotID = ""
+    navigationError = "This page stopped responding. Use Reload to reopen it."
+    showPageState(navigationError!, notice: true)
+  }
+  func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+    if let url = webView.url, (try? policy.checkURL(url.absoluteString)) == nil {
+      snapshotID = ""
+      navigationError = "The redirected website is not allowed. Review Access in the workspace."
+      webView.stopLoading()
+      showPageState(navigationError!, notice: true)
+    }
+  }
+  func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    guard let url = response.response.url, (try? policy.checkURL(url.absoluteString)) != nil,
+      (policy.fullComputer || policy.grants.contains("browser")) else {
+      if response.isForMainFrame {
+        navigationError = "The redirected website is not allowed. Review Access in the workspace."
+        showPageState(navigationError!, notice: true)
+      }
+      decisionHandler(.cancel)
+      return
+    }
+    if response.isForMainFrame { httpStatus = (response.response as? HTTPURLResponse)?.statusCode ?? 0 }
+    decisionHandler(.allow)
   }
   func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
@@ -645,10 +729,12 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
     case "back": view?.goBack()
     case "forward": view?.goForward()
     case "reload":
-      if policy.grants.contains("browser"), let u = view?.url,
+      if (try? policy.require("browser")) != nil, let u = view?.url ?? requestedURL,
         (try? policy.checkURL(u.absoluteString)) != nil
       {
-        view?.reload()
+        navigationError = nil
+        showPageState("Loading " + (u.host ?? "website") + "…", notice: true)
+        if view?.url == nil { view?.load(URLRequest(url: u)) } else { view?.reload() }
       }
     default: break
     }
@@ -658,8 +744,12 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
     guard let u = action.request.url, (try? policy.checkURL(u.absoluteString)) != nil,
-      policy.grants.contains("browser")
+      (policy.fullComputer || policy.grants.contains("browser"))
     else {
+      if action.targetFrame?.isMainFrame != false {
+        navigationError = "This page was not opened because browser access or this website is not allowed. Review Access in the workspace."
+        showPageState(navigationError!, notice: true)
+      }
       decisionHandler(.cancel)
       return
     }
@@ -697,6 +787,8 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, NST
   func read(_ completion: @escaping (Result<Any, Error>) -> Void) {
     do {
       try policy.require("browser")
+      if let navigationError { throw Failure(navigationError) }
+      if view?.isLoading == true { throw Failure("The website is still loading. Read it again after loading finishes; no page content is ready yet.") }
       guard let view, let url = view.url else {
         throw Failure("Open an approved URL in CyMalika Browser first.")
       }

@@ -50,6 +50,7 @@ const hubTabs = [
   ["plans", "Plans", "≡"],
   ["goals", "Goals", "◎"],
   ["resources", "Resources", "◇"],
+  ["tools", "Toolbox", "⚒"],
   ["memory", "Project memory", "⌑"],
   ["computer", "Computer", "⌘"],
   ["browser", "Browser", "↗"],
@@ -141,7 +142,14 @@ function allTools(mode) {
       const extensionServer = extensionMap.get(tool.name)?.server;
       if (extensionServer?.project && extensionServer.project !== scope())
         return false;
-      if (["remote_connections", "remote_command"].includes(tool.name))
+      if (
+        [
+          "remote_connections",
+          "remote_command",
+          "server_status",
+          "server_logs",
+        ].includes(tool.name)
+      )
         return desk.remoteConnections.some((c) => c.enabled);
       if (
         ["resources_list", "resource_read", "resource_search"].includes(
@@ -154,7 +162,20 @@ function allTools(mode) {
       if (tool.name === "project_history")
         return !!project && projectConversations(chats, scope()).length > 0;
       if (tool.name === "project_memory") return !!desk.memories[scope()];
-      if (tool.name === "memory_propose") return !!project;
+      if (
+        [
+          "memory_propose",
+          "memory_search",
+          "credential_locations",
+          "code_map",
+          "code_symbols",
+          "code_references",
+          "project_checks",
+          "run_checks",
+          "git_checkpoint",
+        ].includes(tool.name)
+      )
+        return !!project;
       if (tool.name === "propose_plan")
         return mode === "plan" || !!activePlan();
       if (
@@ -303,6 +324,9 @@ function extraSystem() {
       "\nSaved SSH/VPS connections: " +
       JSON.stringify(remoteProfiles) +
       ". Use remote_connections and remote_command for these servers. Keep remote work separate from the local project; inspect the actual server before making claims.\n";
+  if (project)
+    s +=
+      "\nProject toolbox: before requesting a token or key, use credential_locations with the service name to find saved credentials without exposing their values. Use the local file path in configuration. Use code_map to find source files, code_symbols/code_references for lexical navigation, project_checks before choosing run_checks, memory_search for previous findings, and git_checkpoint for explicitly selected files. Read actual source before editing. Symbol/search matches are not compiler or runtime verification. Server status and logs use saved SSH connections, not web search.\n";
   const recalled = projectRecall(chats, scope(), current?.id);
   if (recalled) s += recalled + "\n";
   const memory = desk.memories[scope()];
@@ -443,6 +467,7 @@ function renderHub(tab, body) {
             plans: "Inspect → review → build",
             goals: "Milestones, evidence, pause & resume",
             resources: "Notes, skills, references & templates",
+            tools: "See the tools your selected model can use",
             memory: "Decisions that stay with this project",
             computer: "Approved apps, one action at a time",
             browser: "Read and test approved websites",
@@ -455,6 +480,19 @@ function renderHub(tab, body) {
       );
       grid.append(b);
     }
+    return;
+  }
+  if (tab === "tools") {
+    const mode = current?.mode || "ask";
+    heading(
+      body,
+      "Tools for your model",
+      "Available in " +
+        mode +
+        " mode. Build enables commands, server operations and edits. Native tool calling and text compatibility use the same tools.",
+    );
+    for (const t of allTools(mode))
+      card(body, t.name.replaceAll("_", " "), t.description);
     return;
   }
   if (tab === "plans") {
@@ -1956,6 +1994,274 @@ async function readAppForModel(a) {
 async function advancedTool(t, mode) {
   const a = t.args || {},
     epoch = taskEpoch;
+  if (t.name === "tool_registry") {
+    const entries = toolRegistrySummary();
+    return {
+      tools: a.category ? entries.filter((entry) => entry.category === a.category) : entries,
+      statuses: { "built-in": "Available in CyMalika now", connectable: "Available after the user connects that service", external: "Available after the user installs the local tool" },
+      note: "The catalog does not install software, create accounts, or grant target access.",
+    };
+  }
+  if (t.name === "connector_status") {
+    const entries = toolRegistrySummary();
+    const wanted = a.name ? entries.filter((entry) => entry.name === a.name) : entries;
+    const connectedServers = [...extensionMap.values()].map((tool) => tool.server).filter(Boolean);
+    return {
+      connectors: wanted.map((entry) => {
+        const matchingMcp = connectedServers.find((server) =>
+          String(server.name || "").toLowerCase().includes(entry.name.replaceAll("_", " ").toLowerCase()) ||
+          entry.name.toLowerCase().includes(String(server.name || "").toLowerCase()),
+        );
+        const savedRemote = ["vps_ssh", "hostinger"].includes(entry.name) && desk.remoteConnections.some((connection) => connection.enabled);
+        return {
+          ...entry,
+          connected: entry.status === "built-in" || Boolean(matchingMcp) || savedRemote,
+          connection: matchingMcp ? { type: "mcp", name: matchingMcp.name } : savedRemote ? { type: "saved-ssh" } : null,
+          next: entry.status === "connectable" && !matchingMcp && !savedRemote ? "Connect the user's account or MCP endpoint in More tools → MCP connections." : entry.status === "external" ? "Install the local tool, then run the tool health check." : "Ready or available through the current connection.",
+        };
+      }),
+      note: "CyMalika reports connection state; it never creates accounts, supplies credentials, or installs software without an explicit user action.",
+    };
+  }
+  if (["public_dns_lookup", "crt_lookup", "web_archive_search"].includes(t.name)) {
+    const validDomain = (value) => {
+      const domain = String(value || "").trim().toLowerCase();
+      if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain))
+        throw Error("Use a public domain name such as example.com.");
+      return domain;
+    };
+    if (t.name === "public_dns_lookup") {
+      const domain = validDomain(a.domain);
+      const type = String(a.type || "A").toUpperCase();
+      if (!/^(A|AAAA|CNAME|MX|NS|TXT|SOA)$/.test(type)) throw Error("Unsupported DNS record type.");
+      const response = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=${type}`, { headers: { accept: "application/dns-json" } });
+      if (!response.ok) throw Error(`Public DNS service returned HTTP ${response.status}.`);
+      const data = await response.json();
+      addActivity("Public DNS lookup", `${domain} ${type}`);
+      return { provider: "Google Public DNS", domain, type, status: data.Status, answers: data.Answer || [] };
+    }
+    if (t.name === "crt_lookup") {
+      const domain = validDomain(a.domain);
+      const response = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(domain)}&output=json`, { headers: { accept: "application/json" } });
+      if (!response.ok) throw Error(`crt.sh returned HTTP ${response.status}.`);
+      const rows = await response.json();
+      const entries = [...new Map(rows.map((row) => [row.id, { id: row.id, issuer: row.issuer_name, names: row.name_value, not_before: row.not_before, not_after: row.not_after }])).values()].slice(0, 200);
+      addActivity("Certificate Transparency lookup", `${domain} · ${entries.length} entries`);
+      return { provider: "crt.sh", domain, entries };
+    }
+    const url = String(a.url || "").trim();
+    let parsed;
+    try { parsed = new URL(url); } catch { throw Error("Use a complete http(s) URL for archive search."); }
+    if (!/^https?:$/.test(parsed.protocol)) throw Error("Archive search only accepts http(s) URLs.");
+    const limit = Math.min(50, Math.max(1, Number(a.limit || 20)));
+    const response = await fetch(`https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(parsed.href)}&output=json&filter=statuscode:200&fl=timestamp,original,statuscode,mimetype&collapse=digest&limit=${limit}`);
+    if (!response.ok) throw Error(`Web archive returned HTTP ${response.status}.`);
+    const rows = await response.json();
+    const columns = rows.shift() || [];
+    addActivity("Web archive search", `${parsed.href} · ${rows.length} captures`);
+    return { provider: "Internet Archive", url: parsed.href, captures: rows.map((row) => Object.fromEntries(columns.map((key, index) => [key, row[index]]))) };
+  }
+  if (
+    [
+      "code_map",
+      "code_symbols",
+      "code_references",
+      "project_checks",
+      "memory_search",
+      "run_checks",
+      "git_checkpoint",
+    ].includes(t.name) &&
+    !project
+  )
+    throw Error("Open a project first.");
+  if (t.name === "credential_locations") {
+    if (!project) throw Error("Open a project first.");
+    const offset = Number(a.offset || 0),
+      limit = Number(a.limit || 20);
+    if (
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    )
+      throw Error("Use a non-negative offset and page size 1–100.");
+    const rows = await native("credentialInventory", {
+      query: String(a.query || ""),
+    });
+    const credentials = rows.filter(
+      (row) => row.credential_fields_present?.length > 0,
+    );
+    const selected = credentials.length ? credentials : rows;
+    addActivity(
+      "Found saved credential locations",
+      credentials.length +
+        " credential-shaped file(s) in " +
+        rows.length +
+        " candidates; no secret values exposed.",
+    );
+    return {
+      project: scope(),
+      locations: selected.slice(offset, offset + limit),
+      total: selected.length,
+      candidate_files_scanned: rows.length,
+      credential_files_found: credentials.length,
+      next_offset: offset + limit < selected.length ? offset + limit : null,
+      secret_values_returned: false,
+      note: "Use the saved file path in local configuration; do not ask the user to paste a token or read its value into chat. Presence alone does not prove a credential is valid.",
+    };
+  }
+  if (t.name === "code_map") {
+    const result = await tool({ name: "list_files", args: {} }, mode);
+    return projectCodeMap(result.files || [], a);
+  }
+  if (t.name === "code_symbols") {
+    const result = await tool(
+      {
+        name: "read_file",
+        args: {
+          path: a.path,
+          start_line: a.start_line || 1,
+          line_count: a.line_count || 400,
+        },
+      },
+      mode,
+    );
+    return {
+      path: a.path,
+      method: "lexical declarations; read full source before editing",
+      symbols: sourceDeclarations(result.content, result.start_line || 1),
+      start_line: result.start_line || 1,
+      end_line: result.end_line,
+      total_lines: result.total_lines,
+      partial: result.partial,
+      next_line: result.next_line,
+    };
+  }
+  if (t.name === "code_references") {
+    if (typeof a.symbol !== "string" || !a.symbol.trim())
+      throw Error("Choose a symbol to search for.");
+    return tool(
+      {
+        name: "search_project",
+        args: { query: a.symbol, path_contains: a.path_contains || "" },
+      },
+      mode,
+    );
+  }
+  if (t.name === "project_checks") {
+    const listing = await tool({ name: "list_files", args: {} }, mode),
+      configs = {};
+    for (const name of [
+      "package.json",
+      "Cargo.toml",
+      "go.mod",
+      "Package.swift",
+    ]) {
+      if ((listing.files || []).includes(name)) {
+        const result = await native("readFile", { path: name });
+        configs[name] = result.content;
+      }
+    }
+    return projectCheckCommands(listing.files || [], configs);
+  }
+  if (t.name === "run_checks") {
+    if (mode !== "build" || !access.commands)
+      throw Error("Running checks requires Build mode and command access.");
+    const result = await approveCommand(a);
+    return {
+      ...result,
+      passed:
+        result?.exit_code === undefined
+          ? null
+          : result.exit_code !== 0
+            ? false
+            : /[|;\n]/.test(a.command)
+              ? null
+              : true,
+      verification: /[|;\n]/.test(a.command)
+        ? "A combined command can mask earlier failures. Inspect the actual check summary; a zero final exit code alone does not prove every check passed."
+        : "Only this command and its actual output were verified, not the entire project.",
+    };
+  }
+  if (t.name === "git_checkpoint") {
+    if (mode !== "build" || !access.git)
+      throw Error("Git checkpoints require Build mode and Git access.");
+    if (!Array.isArray(a.files) || !a.files.length)
+      throw Error("Select explicit files for the checkpoint.");
+    return advancedTool(
+      { name: "git_change", args: { ...a, operation: "commit" } },
+      mode,
+    );
+  }
+  if (t.name === "server_status" || t.name === "server_logs") {
+    const command = serverInspectionCommand(a, t.name === "server_logs");
+    const result = await advancedTool(
+      {
+        name: "remote_command",
+        args: {
+          connection: a.connection,
+          command,
+          reason: "Inspect saved server directly",
+        },
+      },
+      mode,
+    );
+    return {
+      ...result,
+      scope: t.name === "server_logs" ? "service logs" : "server inspection",
+      note: "Report the actual output; a working SSH connection alone does not prove engine readiness.",
+    };
+  }
+  if (t.name === "memory_search") {
+    const query = String(a.query || "")
+        .trim()
+        .toLowerCase(),
+      offset = Number(a.offset || 0),
+      limit = Number(a.limit || 20);
+    if (
+      !query ||
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    )
+      throw Error("Use a query, non-negative offset and page size 1–100.");
+    const matches = [];
+    const note = desk.memories[scope()] || "";
+    if (note.toLowerCase().includes(query)) {
+      const i = note.toLowerCase().indexOf(query);
+      matches.push({
+        kind: "project note",
+        text: note.slice(Math.max(0, i - 160), i + 640),
+      });
+    }
+    for (const chat of projectConversations(chats, scope()))
+      for (const m of chat.display || [])
+        if (
+          ["user", "assistant"].includes(m.role) &&
+          String(m.content || "")
+            .toLowerCase()
+            .includes(query)
+        ) {
+          const i = m.content.toLowerCase().indexOf(query);
+          matches.push({
+            kind: "conversation",
+            chat_id: chat.id,
+            role: m.role,
+            time: m.time,
+            text: m.content.slice(Math.max(0, i - 160), i + 640),
+          });
+        }
+    return {
+      project: scope(),
+      historical: true,
+      total: matches.length,
+      matches: matches.slice(offset, offset + limit),
+      next_offset: offset + limit < matches.length ? offset + limit : null,
+    };
+  }
   if (t.name === "remote_connections")
     return desk.remoteConnections
       .filter((c) => c.enabled)
@@ -1969,9 +2275,11 @@ async function advancedTool(t, mode) {
   if (t.name === "remote_command") {
     if (mode !== "build" || !access.commands)
       throw Error("Remote commands require Build mode and command access.");
-    const connection = desk.remoteConnections.find(
-      (c) => c.id === a.connection && c.enabled,
-    );
+    const enabled = desk.remoteConnections.filter((c) => c.enabled);
+    const named = enabled.filter((c) => c.name === a.connection);
+    const connection =
+      enabled.find((c) => c.id === a.connection) ||
+      (named.length === 1 ? named[0] : null);
     if (!connection)
       throw Error(
         "This connection is disabled or missing. Use remote_connections.",
@@ -2601,10 +2909,18 @@ function updateAttachmentHint() {
     $("capabilityHint").textContent +=
       " · " + imageAttachments.length + " image(s) attached";
 }
-async function modelRequest(req, provider, textMode) {
+const bufferedModelConnections = new Set();
+async function modelRequest(req, provider, textMode, options = {}) {
   const epoch = taskEpoch;
-  req.timeout = Math.max(0, Number(settings.requestTimeout) || 0);
-  if (settings.streaming === false) return native("request", req);
+  req.timeout =
+    options.timeout ?? Math.max(0, Number(settings.requestTimeout) || 0);
+  const connection = JSON.stringify([provider, req.url, req.body?.model]);
+  if (
+    options.internal ||
+    settings.streaming === false ||
+    bufferedModelConnections.has(connection)
+  )
+    return native("request", { ...req, body: { ...req.body, stream: false } });
   req.body.stream = true;
   const s = newStream(provider),
     id = "rpc_" + rpcSession + "_" + ++seq,
@@ -2614,7 +2930,7 @@ async function modelRequest(req, provider, textMode) {
   meta.append(
     elem("span", "avatar", "⌘"),
     elem("span", "assistant-name", assistantName()),
-    elem("small", "muted", "responding live"),
+    elem("small", "message-speaker-type", "AI reply · responding live"),
   );
   row.append(meta, body);
   let streamError = null,
@@ -2625,7 +2941,12 @@ async function modelRequest(req, provider, textMode) {
     if (textMode) body.textContent = "Receiving model action…";
     else if (provider === "ollama" && settings.thinking !== "off")
       body.textContent = "Working through your task…";
-    else richText(body, visibleModelText(s.text, provider === "ollama"));
+    else {
+      const visible = visibleModelText(s.text, provider === "ollama");
+      if (/^\s*<\s*[｜|]\s*DSML\s*[｜|]/.test(visible))
+        body.textContent = "Receiving model tool action…";
+      else richText(body, visible);
+    }
     $("conversation").scrollTop = $("conversation").scrollHeight;
   };
   streamCallbacks.set(id, (line) => {
@@ -2642,7 +2963,7 @@ async function modelRequest(req, provider, textMode) {
       }
     } catch (e) {
       streamError = e;
-      native("cancel").catch(() => {});
+      native("cancelStream", { streamId: id }).catch(() => {});
     }
   });
   try {
@@ -2657,6 +2978,26 @@ async function modelRequest(req, provider, textMode) {
     if (streamError) throw streamError;
     return streamResult(s);
   } catch (e) {
+    const error = streamError || e;
+    if (
+      epoch === taskEpoch &&
+      !cancelled &&
+      isRetryableModelTransportError(error)
+    ) {
+      // Discard partial generations. Tool execution happens only after a complete response.
+      streamCallbacks.delete(id);
+      row.remove();
+      bufferedModelConnections.add(connection);
+      addActivity(
+        "Provider stream interrupted — retrying same model",
+        "Using a complete response instead of streaming for this connection. Completed tool work is preserved.",
+      );
+      $("busyText").textContent = "Reconnecting to the same model…";
+      return await native("request", {
+        ...req,
+        body: { ...req.body, stream: false },
+      });
+    }
     if (epoch === taskEpoch && s.text && !cancelled)
       record(
         "notice",

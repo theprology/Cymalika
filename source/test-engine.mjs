@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  createProgressGuard,
   desktopTaskProgress,
   TOOLS,
   requestFor,
@@ -107,9 +108,9 @@ assert.throws(() =>
   responseFrom("ollama", { message: { content: "I cannot do that" } }, true),
 );
 assert.throws(() => parseJSON("not json"));
-assert.equal(toolsFor("ask").length, 3);
-assert.equal(toolsFor("plan").length, 3);
-assert.equal(toolsFor("build").length, 5);
+assert.equal(toolsFor("ask").length, 4);
+assert.equal(toolsFor("plan").length, 4);
+assert.equal(toolsFor("build").length, 6);
 assert(
   systemPrompt("build", "/project", ["app.py"], true, TOOLS).includes(
     "Never fabricate successful execution",
@@ -464,6 +465,12 @@ for (const provider of ["openai", "ollama", "anthropic"]) {
     assert.notEqual(parsed.toolCalls[0].id, parsed.toolCalls[1].id);
   }
 }
+for (const variant of [dsml.replaceAll("｜DSML｜", " | DSML | "), dsml.replaceAll("｜DSML｜", "|DSML|")]) {
+  const parsed = responseFrom("openai", { choices: [{ message: { content: variant } }] });
+  assert.equal(parsed.toolCalls.length, 2);
+  assert.equal(parsed.toolCalls[0].args.path, "chosenbbh/scanner_jobs.py");
+}
+assert.throws(() => responseFrom("openai", { choices: [{message:{content:'< | DSML | calls> < | DSML | invoke name="read_file">< | DSML | parameter name="args": {"path":"a","result":{}}'}}] }), e => e.code === "MODEL_ACTION_FORMAT");
 for (const malformed of [
   dsml.slice(0, -22),
   dsml.replace(">400<", ">NaN<"),
@@ -523,3 +530,15 @@ assert(!isProjectRecallTask("Analyse the project and run its checks."));
 console.log(
   "PASS: recall-only intent respects negated analysis requests while keeping explicitly requested fresh checks.",
 );
+
+{
+  const guard = createProgressGuard({trusted:true,task:"Check production VPS",files:[]});
+  const command = "echo inspection; ".repeat(300);
+  guard.observe({name:"remote_command",args:{command}}, {exit_code:0,command,output:"=== SYSTEMD ===\nno matching units\n=== PROCESSES ===\nno matching processes\n=== HEALTH ===\nno response"});
+  const prompt = guard.prompt();
+  assert(prompt.includes("no matching units"));
+  assert(prompt.includes("no matching processes"));
+  assert(prompt.includes("no response"));
+  assert(!prompt.includes(command));
+}
+console.log("PASS: remote progress preserves actual negative runtime output instead of long command text.");

@@ -7,6 +7,7 @@ await cp(path.join(root, "source/web"), out, { recursive: true });
 const parts = [];
 for (const file of [
   "engine.mjs",
+  "tool-registry.mjs",
   "markdown.mjs",
   "advanced-engine.mjs",
   "app.mjs",

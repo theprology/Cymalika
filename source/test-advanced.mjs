@@ -225,3 +225,27 @@ assert.throws(() =>
 console.log(
   "PASS: stream assembly for 3 providers, fragmented tool calls, mode/capability gates, scoped resources, plan validation, line diffs, image history/adapters, MCP header validation.",
 );
+
+const { remoteTaskRoute } = await import("./web/advanced-engine.mjs");
+const savedServer = [{ id: "fixture", enabled: true }];
+assert.equal(
+  remoteTaskRoute("Check whether the Hostinger engine is running", savedServer),
+  true,
+);
+assert.equal(
+  remoteTaskRoute("Make chosenbbh operational in production", savedServer),
+  true,
+);
+assert.equal(
+  remoteTaskRoute("What does deploy the engine mean?", savedServer),
+  false,
+);
+assert.equal(
+  remoteTaskRoute("Check the VPS using the browser", savedServer),
+  false,
+);
+assert.equal(remoteTaskRoute("Check the VPS", [{ enabled: false }]), false);
+assert.equal(remoteTaskRoute("Fix the CSS file", savedServer), false);
+console.log(
+  "PASS: operational server tasks prefer saved SSH connections; explanations and explicit browser requests keep their requested workflow.",
+);

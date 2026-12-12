@@ -1864,9 +1864,10 @@ vm.runInContext(
  settings={...defaults,model:"same-checkpoint-model",protocol:"native",streaming:false,context:4096,maxTokens:0,recoveryPolicy:"continue",rounds:0};
  files=Array.from({length:7},(_,i)=>"src/part"+i+".py");
  globalThis.plannedReads=[];globalThis.planningCalls=0;globalThis.mainPlanningCalls=0;
- native=async(action,args)=>{if(action==="readFile"){plannedReads.push(args.path);return {path:args.path,content:"def part(): pass",hash:args.path};}return {};};
- modelRequest=async request=>{
+ native=async(action,args)=>{if(action==="readFile"){plannedReads.push(args.path);return {path:args.path,content:"def part(): pass\\n".repeat(150),hash:args.path};}return {};};
+ modelRequest=async (request,provider,textMode,options)=>{
    if(request.body.messages[0].content.startsWith("Return ONLY JSON")){
+     if(options?.timeout!==90 || options?.internal!==true || request.body.options.num_predict!==1200)throw Error("Checkpoint must use bounded internal request");
      planningCalls++;
      return {message:{content:JSON.stringify({notes:"Six modules inspected. The seventh remains.",remaining:["seventh module"],ready_to_report:false,next_reads:[{path:"src/part6.py",start_line:1,line_count:30},{path:"../secret.txt"}]})}};
    }
@@ -1907,6 +1908,69 @@ console.log(
 
 vm.runInContext(
   `
+ cancelled=false;busy=false;approval=null;access.files=true;access.computerAccess=false;
+ settings={...defaults,model:"checkpoint-timeout-fixture",protocol:"native",streaming:false,context:4096,maxTokens:0,recoveryPolicy:"continue",rounds:0};
+ files=Array.from({length:6},(_,i)=>"src/part"+i+".py");
+ globalThis.timeoutMainCalls=0;globalThis.timeoutCheckpointCalls=0;
+ native=async(action,args)=>action==="readFile"?{path:args.path,content:"def part(): pass\\n".repeat(150),hash:args.path}:{};
+ modelRequest=async(request,provider,textMode,options)=>{
+   if(request.body.messages[0].content.startsWith("Return ONLY JSON")){
+     timeoutCheckpointCalls++;
+     if(options?.timeout!==90 || !options.internal)throw Error("Missing checkpoint deadline");
+     throw Error("The request timed out");
+   }
+   timeoutMainCalls++;
+   if(timeoutMainCalls===1)return {message:{tool_calls:files.map(path=>({function:{name:"read_file",arguments:{path}}}))}};
+   return {message:{content:"Completed representative source analysis. Six source modules inspected; runtime was not tested."}};
+ };
+ current={id:"checkpoint-timeout",mode:"build",messages:[{role:"user",content:"Prior history "+"x".repeat(20000)},{role:"assistant",content:"Earlier answer "+"y".repeat(20000)}],display:[],created:Date.now()};
+ $("prompt").value="Perform a read-only representative source analysis. No runtime checks.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.timeoutCheckpointCalls, 1);
+assert.equal(context.timeoutMainCalls, 2);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) =>
+      m.content.startsWith("Completed representative source analysis."),
+    ),
+);
+console.log(
+  "PASS: optional checkpoint timeout preserves actual evidence and continues to the final answer.",
+);
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;access.files=true;access.computerAccess=false;
+ settings={...defaults,model:"old-chat-fixture",protocol:"native",streaming:false,context:4096,maxTokens:0,recoveryPolicy:"continue",rounds:0};
+ files=Array.from({length:6},(_,i)=>"src/part"+i+".py");globalThis.oldChatCalls=0;
+ native=async(action,args)=>action==="readFile"?{path:args.path,content:"def part(): pass",hash:args.path}:{};
+ modelRequest=async request=>{
+   if(request.body.messages[0].content.startsWith("Return ONLY JSON"))throw Error("Old conversation removal must not trigger checkpoint");
+   oldChatCalls++;
+   if(oldChatCalls===1)return {message:{tool_calls:files.map(path=>({function:{name:"read_file",arguments:{path}}}))}};
+   return {message:{content:"Completed current analysis from six short reads. Runtime not tested."}};
+ };
+ current={id:"old-chat-no-checkpoint",mode:"build",messages:[{role:"user",content:"Prior task "+"x".repeat(20000)},{role:"assistant",content:"Old answer "+"y".repeat(20000)}],display:[],created:Date.now()};
+ $("prompt").value="Perform a read-only representative source analysis. No runtime checks.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.oldChatCalls, 2);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) => m.content.startsWith("Completed current analysis")),
+);
+console.log(
+  "PASS: omitting old conversations does not trigger working-note generation for a small current task.",
+);
+
+vm.runInContext(
+  `
  cancelled=false;busy=false;approval=null;tool=originalToolForDesktopRegression;
  access.files=true;access.edits=true;access.commands=true;access.computerAccess=true;access.computer=true;access.browser=true;computerSession={enabled:true,home:"/fixture"};
  settings={...defaults,model:"existing-dsml-fixture",protocol:"auto",streaming:false,context:16384,maxTokens:0,recoveryPolicy:"continue",rounds:0};
@@ -1917,7 +1981,7 @@ vm.runInContext(
    dsmlRequests++;
    if(dsmlRequests===1)return {message:{content:'<｜DSML｜ calls><｜DSML｜ invoke name="read_file">'}};
    if(dsmlRequests===2)return {message:{content:'<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">README.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'}};
-   return {message:{content:JSON.stringify({action:"finish",message:"Completed source analysis report: fixture service, persistence and tests are documented in README.md. Runtime was not tested."})}};
+   return {message:{content:"Completed source analysis report: fixture service, persistence and tests are documented in README.md. Runtime was not tested."}};
  };
  current={id:"dsml-recovery-report",mode:"build",messages:[],display:[],created:Date.now()};
  $("prompt").value="Read the project documentation and explain its structure. Read-only analysis, no runtime checks.";
@@ -2257,4 +2321,372 @@ assert(
 );
 console.log(
   "PASS: real send loop reuses duplicate GitHub read, executes SSH once, and accepts final connection report without restarting checks.",
+);
+
+// Saving during startup must never overwrite the existing history with defaults.
+vm.runInContext(
+  `
+ globalThis.historySaveCalls=[];stateLoaded=false;savingState=false;saveAgain=false;
+ native=async(action,args)=>{historySaveCalls.push(action);return true;};
+`,
+  context,
+);
+await vm.runInContext("save()", context);
+assert.equal(context.historySaveCalls.length, 0);
+vm.runInContext(
+  `
+ stateLoaded=true;globalThis.pendingHistorySave=null;
+ native=(action,args)=>{historySaveCalls.push({action,args});return new Promise(resolve=>pendingHistorySave=resolve);};
+`,
+  context,
+);
+const saveOne = vm.runInContext("save()", context);
+await vm.runInContext("save()", context);
+assert.equal(
+  context.historySaveCalls.length,
+  1,
+  "Only one history snapshot crosses the native bridge at once",
+);
+context.pendingHistorySave(true);
+await saveOne;
+assert.equal(vm.runInContext("savingState", context), false);
+console.log(
+  "PASS: startup cannot save empty defaults and concurrent history saves are coalesced.",
+);
+vm.runInContext(
+  `native=async(action,args)=>({archived_result:'a'.repeat(64),total_bytes:args.text?.length});`,
+  context,
+);
+const largeObservation = { output: "x".repeat(100000) };
+const archived = await vm.runInContext(
+  'storedToolResult({output:"x".repeat(100000)},"search_project")',
+  context,
+);
+assert.equal(archived.archived_result, "a".repeat(64));
+const page = await vm.runInContext(
+  'storedToolResult({text:"x".repeat(17000)},"read_tool_result")',
+  context,
+);
+assert.equal(
+  page.text.length,
+  17000,
+  "Archive pages are not recursively re-archived before the model sees them",
+);
+console.log(
+  "PASS: large observations leave the live transcript while archive-read pages remain directly usable.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;imageAttachments=[];attachments=[];approval=null;
+ settings={...defaults,model:'existing-model',streaming:false,rounds:4};
+ project={path:'/fixture',name:'Fixture'};files=[];
+ desk.remoteConnections=[{id:'saved-vps',name:'Hostinger',host:'fixture-vps',enabled:true}];
+ current={id:'ask-server-routing',mode:'ask',messages:[],display:[],created:Date.now()};
+ globalThis.serverRoutingRequests=0;
+ modelRequest=async()=>{serverRoutingRequests++;throw Error('Ask must explain missing command capability before making provider requests');};
+ $('prompt').value='Check whether the Hostinger engine is running';
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.serverRoutingRequests, 0);
+assert.match(api.getCurrent().display.at(-1).content, /Choose Build/);
+vm.runInContext(
+  `
+ cancelled=false;busy=false;imageAttachments=[];attachments=[];approval=null;
+ settings={...defaults,model:'existing-model',streaming:false,rounds:4};
+ access.computerAccess=true;access.browser=true;access.commands=true;
+ current={id:'build-server-routing',mode:'build',messages:[],display:[],created:Date.now()};
+ globalThis.serverRoutingOffers=[];globalThis.serverRoutingRuns=0;
+ native=async(action,args)=>{
+   if(action==='remoteCommand'){serverRoutingRuns++;return {exit_code:0,output:'fixture-vps'};}
+   return {};
+ };
+ reviewAction=async(title,args,fn)=>fn();tool=api.coreTool;
+ modelRequest=async request=>{
+   const names=(request.body.tools||[]).map(t=>t.function?.name||t.name);serverRoutingOffers.push(names);
+   if(serverRoutingOffers.length===1)return {message:{tool_calls:[{function:{name:'remote_command',arguments:{connection:'saved-vps',command:'hostname'}}}]}};
+   return {message:{content:'The saved Hostinger SSH connection returned fixture-vps with exit code 0. This verifies connectivity only, not engine readiness. No changes were made.'}};
+ };
+ $('prompt').value='Check whether the Hostinger engine is running';
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.serverRoutingRuns, 1);
+assert(context.serverRoutingOffers[0].includes("remote_command"));
+assert(!context.serverRoutingOffers[0].some((n) => n.startsWith("browser_")));
+assert(context.serverRoutingOffers[1].includes("browser_search"));
+console.log(
+  "PASS: Ask explains the Build requirement; operational server checks offer SSH before browsing and restore browsing after a direct server attempt.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;tool=api.coreTool;approveCommand=actualCommandForTest;
+ access.files=true;access.commands=true;access.git=true;access.computerAccess=true;computerSession={enabled:true};
+ settings={...defaults,model:'existing-model',context:16384};
+ project={path:'/toolbox-fixture',name:'Fixture'};
+ current={id:'toolbox',mode:'build',messages:[],display:[],created:Date.now()};
+ desk.remoteConnections=[{id:'saved-vps',host:'fixture-vps',name:'Fixture VPS',enabled:true}];
+ desk.memories['/toolbox-fixture']='Previous engine inspection found a missing worker.';
+ chats=[{id:'same',project:'/toolbox-fixture',display:[{role:'assistant',content:'Engine worker remains offline.'}]},{id:'other',project:'/other',display:[{role:'assistant',content:'Private unrelated engine details.'}]}];
+ globalThis.toolboxCalls=[];globalThis.checkExit=1;
+ native=async(action,args)=>{
+  toolboxCalls.push({action,args});
+  if(action==='listFiles')return ['worker.py','package.json','tests/test_worker.py'];
+  if(action==='readFile')return {content:args.path==='package.json'?'{"scripts":{"test":"node --test"}}':'class Worker:\\n    def run(self):\\n        pass',hash:'fixture-hash'};
+  if(action==='search')return {match_count:1,matches:[{path:'worker.py',line:1,text:'class Worker:'}]};
+  if(action==='prepareCommand')return {id:'check',command:args.command,cwd:'/toolbox-fixture'};
+  if(action==='executeCommand')return {exit_code:checkExit,output:checkExit?'one test failed':'checks finished'};
+  if(action==='remoteCommand')return {exit_code:0,output:'fixture-vps'};
+  if(action==='gitChange')return {exit_code:0,output:'checkpoint created'};
+  return {};
+ };
+ reviewAction=async(title,args,fn)=>fn();
+`,
+  context,
+);
+assert.equal((await api.tool({ name: "code_map", args: {} }, "ask")).total, 2);
+const declarations = await api.tool(
+  {
+    name: "code_symbols",
+    args: { path: "worker.py", start_line: 1, line_count: 2 },
+  },
+  "ask",
+);
+assert.deepEqual(
+  Array.from(declarations.symbols, (x) => x.name),
+  ["Worker", "run"],
+);
+assert.equal(
+  declarations.hash,
+  undefined,
+  "symbols must not authorize a full-source overwrite",
+);
+assert.equal(
+  (
+    await api.tool(
+      { name: "code_references", args: { symbol: "Worker" } },
+      "ask",
+    )
+  ).match_count,
+  1,
+);
+assert(
+  (await api.tool({ name: "project_checks", args: {} }, "ask")).checks.some(
+    (x) => x.command === "npm run test",
+  ),
+);
+const memory = await api.tool(
+  { name: "memory_search", args: { query: "engine" } },
+  "ask",
+);
+assert.equal(memory.historical, true);
+assert.equal(memory.matches.length, 2);
+assert(!JSON.stringify(memory).includes("unrelated"));
+assert.equal(
+  (
+    await api.tool(
+      {
+        name: "run_checks",
+        args: { command: "node --test", reason: "Verify fixture" },
+      },
+      "build",
+    )
+  ).passed,
+  false,
+);
+vm.runInContext("checkExit=0", context);
+assert.equal(
+  (
+    await api.tool(
+      {
+        name: "run_checks",
+        args: { command: "node --test", reason: "Verify fixture" },
+      },
+      "build",
+    )
+  ).passed,
+  true,
+);
+assert.equal(
+  (
+    await api.tool(
+      {
+        name: "run_checks",
+        args: { command: "pytest | tail -1", reason: "Verify fixture" },
+      },
+      "build",
+    )
+  ).passed,
+  null,
+);
+await assert.rejects(
+  api.tool({ name: "run_checks", args: { command: "anything" } }, "ask"),
+  /Build/,
+);
+await api.tool(
+  {
+    name: "server_status",
+    args: { connection: "saved-vps", service: "worker.service" },
+  },
+  "build",
+);
+await api.tool(
+  {
+    name: "server_logs",
+    args: { connection: "saved-vps", service: "worker.service", lines: 20 },
+  },
+  "build",
+);
+const remote = context.toolboxCalls.filter((x) => x.action === "remoteCommand");
+assert.match(remote[0].args.command, /systemctl status/);
+assert.match(remote[1].args.command, /journalctl/);
+await assert.rejects(
+  api.tool(
+    { name: "server_status", args: { connection: "disabled" } },
+    "build",
+  ),
+  /disabled|missing/,
+);
+await assert.rejects(
+  api.tool(
+    {
+      name: "server_logs",
+      args: { connection: "saved-vps", service: "worker; bad" },
+    },
+    "build",
+  ),
+  /shell syntax/,
+);
+await api.tool(
+  {
+    name: "git_checkpoint",
+    args: {
+      files: ["worker.py"],
+      message: "Checkpoint fixture",
+      reason: "Save reviewed work",
+    },
+  },
+  "build",
+);
+assert.equal(
+  context.toolboxCalls.filter((x) => x.action === "gitChange").length,
+  1,
+);
+console.log(
+  "PASS: real toolbox handlers use native file/command/server/Git bridges; memory stays project-scoped; failed or masked checks never claim success.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;imageAttachments=[];attachments=[];tool=api.coreTool;
+ access.files=true;access.commands=true;access.computerAccess=false;
+ project={path:'/credential-fixture',name:'Fixture'};files=[];chats=[];
+ current={id:'credential-lookup-completion',mode:'ask',messages:[],display:[],created:Date.now()};
+ settings={...defaults,provider:'ollama',model:'existing-model',streaming:false,rounds:0,recoveryPolicy:'continue'};
+ globalThis.credentialLookupRequests=0;
+ native=async action=>{
+   if(action==='credentialInventory')return [{path:'.local/hackerone-owner-connection/credential.json',credential_fields_present:['identifier','token'],secret_values_returned:false},{path:'.local/hackerone/review.json',credential_fields_present:[],secret_values_returned:false}];
+   if(action==='readFile')throw Error('Metadata lookup must not be forced into reading credentials or source');
+   return {};
+ };
+ modelRequest=async()=>{
+   credentialLookupRequests++;
+   if(credentialLookupRequests===1)return {message:{tool_calls:[{function:{name:'credential_locations',arguments:{query:'hackerone'}}}]}};
+   if(credentialLookupRequests>2)throw Error('Completed credential lookup incorrectly restarted');
+   return {message:{content:'Found .local/hackerone-owner-connection/credential.json. The token and identifier fields are present. No secret values were read into chat. API validity was not tested.'}};
+ };
+ $('prompt').value='Before asking me for another HackerOne token, use credential_locations with query hackerone to find the saved credential in this project yourself. Tell me its path and whether token and identifier fields are present. Return metadata only: do not read, print or send secret values, do not run commands and do not change anything. Do not claim the token is valid based only on presence.';
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.credentialLookupRequests, 2);
+const lookupChat = api.getCurrent();
+assert.match(lookupChat.display.at(-1).content, /Found .*credential.json/);
+const lookup = JSON.parse(
+  lookupChat.messages.find(
+    (m) => m.role === "tool" && m.name === "credential_locations",
+  ).content,
+);
+assert.equal(lookup.total, 1);
+assert.equal(lookup.candidate_files_scanned, 2);
+console.log(
+  "PASS: saved-credential metadata lookup finishes without forced source reads, secret exposure or extra provider turns.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;tool=originalToolForDesktopRegression;
+ access.files=true;access.commands=true;access.edits=true;access.computerAccess=true;
+ settings={...defaults,provider:"ollama",model:"existing-deployment-model",protocol:"native",streaming:false,context:16384,recoveryPolicy:"continue",rounds:0};
+ project={path:"/fixture",name:"fixture"};files=["deployment/compose.json"];attachments=[];imageAttachments=[];
+ desk.remoteConnections=[{id:"vps-fixture",name:"Production VPS",host:"fixture.invalid",user:"root",directory:"/opt",enabled:true}];
+ globalThis.deploymentCalls=0;globalThis.deploymentNativeCommands=[];
+ native=async(action,args)=>{if(action==="remoteCommand"){deploymentNativeCommands.push(args.command);return {exit_code:0,output:args.command==="hostname"?"fixture server: no app deployed":"fixture startup verified: health 200; heartbeat advanced"};}return {};};
+ modelRequest=async request=>{
+   deploymentCalls++;
+   if(deploymentCalls===1)return {message:{tool_calls:[{function:{name:"remote_command",arguments:{connection:"Production VPS",command:"hostname",reason:"Inspect current server"}}}]}};
+   if(deploymentCalls===2)return {message:{content:"No deploy was performed: no artifacts on the host. Say the word and I will transfer the available source and bring it up."}};
+   if(deploymentCalls===3){
+     if(!request.body.messages.some(m=>m.content?.includes("An empty remote app directory is a deployment step")))throw Error("Missing authorized follow-through guidance");
+     return {message:{tool_calls:[{function:{name:"remote_command",arguments:{connection:"vps-fixture",command:"fixture-deploy-and-check",reason:"Perform fixture deployment and verification"}}}]}};
+   }
+   return {message:{content:"Deployment verified in fixture: health returned 200 and heartbeat advanced."}};
+ };
+ current={id:"deployment-follow-through",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Deploy the app to the saved Hostinger VPS and verify it works.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.deploymentCalls, 4);
+assert.deepEqual(Array.from(context.deploymentNativeCommands), [
+  "hostname",
+  "fixture-deploy-and-check",
+]);
+assert(
+  api
+    .getCurrent()
+    .display.some((m) =>
+      m.content.startsWith("Deployment verified in fixture"),
+    ),
+);
+assert(!api.getCurrent().display.some((m) => m.role === "approval"));
+assert(
+  !api.getCurrent().display.some((m) => m.content.includes("Say the word")),
+);
+console.log(
+  "PASS: real agent loop continues past inspection-only deployment deferral with Full access, resolves unique connection names, executes the next tool and delivers verified fixture results without approval cards.",
+);
+
+vm.runInContext(
+  `
+ cancelled=false;busy=false;approval=null;
+ globalThis.deferredAgainCalls=0;
+ modelRequest=async()=>{deferredAgainCalls++;return {message:{content:"Say the word and I will transfer the source and deploy."}};};
+ current={id:"no-progress-deployment",mode:"build",messages:[],display:[],created:Date.now()};
+ $("prompt").value="Deploy the app on the saved Hostinger VPS.";
+`,
+  context,
+);
+await api.sendReal();
+assert.equal(context.deferredAgainCalls, 3);
+assert(
+  api
+    .getCurrent()
+    .display.some(
+      (m) =>
+        m.role === "assistant" &&
+        m.content.startsWith("Deployment is incomplete:"),
+    ),
+);
+assert(
+  !api.getCurrent().display.some((m) => m.content.includes("Say the word")),
+);
+console.log(
+  "PASS: repeated authorization deferrals end honestly as incomplete instead of an infinite recovery or a false success summary.",
 );

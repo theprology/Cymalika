@@ -1,3 +1,12 @@
+export function isRetryableModelTransportError(error) {
+  const message = String(error?.message || error || "");
+  if (/cancelled|canceled|abort|API (400|401|403|404|405|422)\b/i.test(message))
+    return false;
+  return /cannot parse response|could not parse response|NSURLErrorDomain.{0,30}-1017|invalid streaming event|timed out|timeout|network|fetch failed|API (429|500|502|503|504)\b|temporarily unavailable|connection (reset|lost)|connection was lost/i.test(
+    message,
+  );
+}
+
 export function newStream(provider) {
   return {
     provider,
@@ -147,6 +156,160 @@ export function connectionProfile(input) {
   };
 }
 export const ADVANCED_TOOLS = [
+  {
+    name: "tool_registry",
+    description: "List CyMalika integrations and whether each is built in, connectable, or requires a local installation.",
+    parameters: { type: "object", properties: { category: { type: "string" } } },
+  },
+  {
+    name: "connector_status",
+    description: "Check whether a CyMalika integration is built in, connected through MCP or a saved server, or still needs the user's account or local installation.",
+    parameters: { type: "object", properties: { name: { type: "string" } } },
+  },
+  {
+    name: "public_dns_lookup",
+    description: "Read public DNS records for a domain through DNS-over-HTTPS. This is read-only and does not scan or change the domain.",
+    parameters: { type: "object", properties: { domain: { type: "string" }, type: { type: "string" } }, required: ["domain"] },
+  },
+  {
+    name: "crt_lookup",
+    description: "Read public Certificate Transparency entries for a domain from crt.sh. This is read-only public information.",
+    parameters: { type: "object", properties: { domain: { type: "string" } }, required: ["domain"] },
+  },
+  {
+    name: "web_archive_search",
+    description: "Search public web-archive indexes for a URL. This is read-only and returns archive links and timestamps.",
+    parameters: { type: "object", properties: { url: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["url"] },
+  },
+  {
+    name: "credential_locations",
+    description:
+      "Find saved credential file locations in this project's hidden configuration folders before asking the user for another token. Returns paths and field-presence metadata only, never secret values. This does not verify API validity.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Service name, for example hackerone",
+        },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "code_map",
+    description:
+      "List project source paths by language and likely entry points. Paginated actual file inventory, not a dependency graph.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1 },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "code_symbols",
+    description:
+      "Read declarations from a source file range: functions, classes and types. Lexical navigation, not compiler verification.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        start_line: { type: "integer", minimum: 1 },
+        line_count: { type: "integer", minimum: 1 },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "code_references",
+    description:
+      "Find literal references to a symbol in project files. Matches are text evidence, not proof of a runtime call.",
+    parameters: {
+      type: "object",
+      properties: {
+        symbol: { type: "string" },
+        path_contains: { type: "string" },
+      },
+      required: ["symbol"],
+    },
+  },
+  {
+    name: "project_checks",
+    description:
+      "Discover test, lint and build commands from actual project configuration. Does not run commands.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "run_checks",
+    description:
+      "Run a chosen test/lint/build command and return its actual output and exit code. Build mode and command access required.",
+    parameters: {
+      type: "object",
+      properties: { command: { type: "string" }, reason: { type: "string" } },
+      required: ["command", "reason"],
+    },
+  },
+  {
+    name: "server_status",
+    description:
+      "Inspect a saved Linux SSH server directly: host identity, uptime and a service status or running containers. This never starts services.",
+    parameters: {
+      type: "object",
+      properties: {
+        connection: { type: "string" },
+        service: { type: "string" },
+      },
+      required: ["connection"],
+    },
+  },
+  {
+    name: "server_logs",
+    description:
+      "Read recent journal logs for one explicitly named Linux systemd service on a saved SSH server.",
+    parameters: {
+      type: "object",
+      properties: {
+        connection: { type: "string" },
+        service: { type: "string" },
+        lines: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      required: ["connection", "service"],
+    },
+  },
+  {
+    name: "memory_search",
+    description:
+      "Search saved notes and conversations for the current project. Historical findings need fresh checks before claiming current readiness.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "git_checkpoint",
+    description:
+      "Commit explicitly selected files as a recoverable Git checkpoint. Never stages the entire project automatically.",
+    parameters: {
+      type: "object",
+      properties: {
+        files: { type: "array", items: { type: "string" }, minItems: 1 },
+        message: { type: "string" },
+        reason: { type: "string" },
+      },
+      required: ["files", "message", "reason"],
+    },
+  },
   {
     name: "remote_connections",
     description:
@@ -573,6 +736,10 @@ export function permittedTools(
 ) {
   const write = new Set([
     "remote_command",
+    "server_status",
+    "server_logs",
+    "run_checks",
+    "git_checkpoint",
     "computer_open_app",
     "computer_navigate",
     "password_fill",
@@ -594,6 +761,15 @@ export function permittedTools(
   ]);
   const required = {
     remote_command: "commands",
+    server_status: "commands",
+    server_logs: "commands",
+    run_checks: "commands",
+    git_checkpoint: "git",
+    code_map: "files",
+    credential_locations: "files",
+    code_symbols: "files",
+    code_references: "files",
+    project_checks: "files",
     computer_apps: "computerAccess",
     computer_open_app: "computerAccess",
     computer_navigate: "computerAccess",
@@ -607,6 +783,7 @@ export function permittedTools(
     list_files: "files",
     search_project: "files",
     read_file: "files",
+    read_tool_result: "files",
     request_edit: "edits",
     request_command: "commands",
     browser_screenshot: "browser",
@@ -874,5 +1051,223 @@ export function githubRepositoryTool(tool) {
   return (
     !!tool?.inputSchema?.properties?.owner &&
     !!tool?.inputSchema?.properties?.repo
+  );
+}
+
+// Completion coaching only; this never grants permissions or executes a proposal.
+export function deploymentContinuation(task, reply, trusted) {
+  const requested = String(task || "").replace(
+    /\b(?:do not|don't|never)\b[^.!?;\n]*/gi,
+    " ",
+  );
+  if (
+    !trusted ||
+    !/\b(?:deploy|redeploy|bring.{0,30}(?:up|online)|make.{0,40}(?:running|operational))\b/i.test(
+      requested,
+    )
+  )
+    return false;
+  if (
+    /\b(?:explain|how (?:do|can|to)|plan only|read.only|without (?:deploying|changes))\b/i.test(
+      requested,
+    )
+  )
+    return false;
+  if (
+    /\bif\b[^.!?]{0,100}\b(?:absent|missing|not deployed|no deployment)\b[^.!?]{0,100}\b(?:report|finish|stop)\b/i.test(
+      requested,
+    )
+  )
+    return false;
+  const text = String(reply || "");
+  const permissionOnly =
+    /\b(?:say the word|give me the go.?ahead|shall I (?:deploy|transfer|upload|proceed)|(?:want|like) me to (?:deploy|transfer|upload|start|proceed)|may I (?:deploy|transfer|upload|proceed))\b/i.test(
+      text,
+    );
+  const admittedMissing =
+    /\b(?:no deploy(?:ment)? (?:was|has been) (?:performed|done)|not (?:yet )?deployed|backend is absent|no (?:application )?code (?:on|onto) the (?:host|server)|no artifacts on the host)\b/i.test(
+      text,
+    );
+  const specificQuestion =
+    /\b(?:which|what)\b[^?\n]{0,100}\b(?:domain|hostname|server|database|account|configuration path)\b[^?\n]*\?/i.test(
+      text,
+    );
+  return permissionOnly || (admittedMissing && !specificQuestion);
+}
+
+export function remoteTaskRoute(task, connections = []) {
+  const text = String(task || "").replace(
+    /\b(?:do not|don't|never|without|no)\b[^.!?;\n]*(?:[.!?;\n]|$)/gi,
+    " ",
+  );
+  if (
+    !connections.some((c) => c.enabled) ||
+    /\b(what (does|is)|explain|meaning of|how (do|can|to))\b/i.test(text)
+  )
+    return false;
+  if (/\b(hpanel|hosting panel|using the browser|in the browser)\b/i.test(text))
+    return false;
+  const server =
+    /\b(hostinger|vps|ssh|server|production|deploy(?:ment)?|engine)\b/i.test(
+      text,
+    );
+  const action =
+    /\b(check|inspect|verify|connect|start|restart|stop|deploy|fix|repair|complete|make|run|operational|online|running)\b/i.test(
+      text,
+    );
+  return server && action;
+}
+
+export function projectCodeMap(files, args = {}) {
+  const query = String(args.query || "").toLowerCase();
+  const offset = Number(args.offset || 0),
+    limit = Number(args.limit || 80);
+  if (
+    !Number.isInteger(offset) ||
+    offset < 0 ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 200
+  )
+    throw Error("Use a non-negative offset and a page size of 1–200.");
+  const extensions = new Set([
+    "py",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "jsx",
+    "swift",
+    "rs",
+    "go",
+    "dart",
+    "java",
+    "kt",
+    "kts",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "cs",
+    "rb",
+    "php",
+    "sh",
+    "vue",
+    "svelte",
+  ]);
+  const source = files.filter(
+    (p) =>
+      extensions.has(p.split(".").at(-1)?.toLowerCase()) &&
+      p.toLowerCase().includes(query),
+  );
+  const languages = {};
+  for (const p of source) {
+    const ext = p.split(".").at(-1).toLowerCase();
+    languages[ext] = (languages[ext] || 0) + 1;
+  }
+  return {
+    kind: "source_file_inventory",
+    total: source.length,
+    languages,
+    files: source.slice(offset, offset + limit),
+    next_offset: offset + limit < source.length ? offset + limit : null,
+    likely_entry_points: source
+      .filter((p) =>
+        /(^|\/)(main|index|app|server|__main__|manage)\.[^/]+$/.test(p),
+      )
+      .slice(0, 30),
+  };
+}
+export function sourceDeclarations(text, startLine = 1) {
+  const declarations = [];
+  for (const [i, line] of String(text).split("\n").entries()) {
+    const match =
+      line.match(
+        /^\s*(?:(?:export|default|public|private|protected|internal|open|static|final|abstract|override|async|pub|nonisolated|mutating)\s+)*(class|struct|interface|enum|protocol|typealias|type|def|func|function|fn)\s+([A-Za-z_$][\w$]*)/,
+      ) ||
+      line.match(/^\s*(func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)\s*\(/) ||
+      line.match(
+        /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+      );
+    if (match)
+      declarations.push({
+        name: match[2] || match[1],
+        kind: match[2] ? match[1] : "function",
+        line: startLine + i,
+      });
+  }
+  return declarations;
+}
+export function projectCheckCommands(files, configs) {
+  const checks = [];
+  if (configs["package.json"]) {
+    const data = JSON.parse(configs["package.json"]);
+    for (const [name, script] of Object.entries(data.scripts || {}))
+      if (
+        /^(test|lint|check|typecheck|build)(:|$)/.test(name) &&
+        /^[\w:-]+$/.test(name)
+      )
+        checks.push({
+          name,
+          command: "npm run " + name,
+          definition: script,
+          source: "package.json",
+        });
+  }
+  if (files.some((p) => /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/.test(p)))
+    checks.push({
+      name: "Python tests",
+      command: "python -m pytest",
+      source: "test file inventory",
+      note: "Use the project's configured Python environment; pytest availability is not verified.",
+    });
+  if (configs["Cargo.toml"])
+    checks.push({
+      name: "Rust tests",
+      command: "cargo test",
+      source: "Cargo.toml",
+    });
+  if (configs["go.mod"])
+    checks.push({
+      name: "Go tests",
+      command: "go test ./...",
+      source: "go.mod",
+    });
+  if (configs["Package.swift"])
+    checks.push({
+      name: "Swift tests",
+      command: "swift test",
+      source: "Package.swift",
+    });
+  return { executed: false, checks };
+}
+export function serverInspectionCommand(args, logs = false) {
+  const service = String(args.service || "");
+  if (service && !/^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/.test(service))
+    throw Error("Use a systemd service name without spaces or shell syntax.");
+  if (logs) {
+    const lines = Number(args.lines || 100);
+    if (!service || !Number.isInteger(lines) || lines < 1 || lines > 500)
+      throw Error("Choose a service and 1–500 log lines.");
+    return "journalctl --no-pager -n " + lines + " --unit=" + service;
+  }
+  return (
+    "hostname\nuname -s\nuptime\n" +
+    (service
+      ? "systemctl status --no-pager -- " + service
+      : "if command -v docker >/dev/null 2>&1; then docker ps; fi")
+  );
+}
+
+export function isCredentialLocationTask(task) {
+  const active = String(task || "").replace(
+    /\b(?:do not|don’t|don't|never)\b[^.!?\n]*/gi,
+    "",
+  );
+  return (
+    /credential_locations|\b(credentials?|tokens?|api keys?)\b/i.test(active) &&
+    /\b(find|locate|where|saved|existing|location|path)\b/i.test(active) &&
+    !/\b(analy[sz]e|audit|validate|authenticate)\b/i.test(active)
   );
 }

@@ -72,6 +72,37 @@ final class Workspace {
     let text = try String(contentsOf: url, encoding: .utf8)
     return ["path": path, "content": text, "hash": digest(text)]
   }
+  func credentialLocations(_ query: String) throws -> [[String: Any]] {
+    guard let root, query.range(of: "^[A-Za-z0-9_.-]{2,80}$", options: .regularExpression) != nil else { throw Failure("Open a project and provide a service name, such as hackerone.") }
+    let names = Set(["token", "identifier", "username", "api_key", "apiKey", "access_token", "secret", "password", "client_id", "client_secret"])
+    let roots = [".local", ".config", ".secrets", "config", "credentials", "secrets"]
+    let skip = Set([".git", "node_modules", ".venv", "venv", "__pycache__"])
+    var results: [[String: Any]] = []
+    for name in roots {
+      let folder = root.appendingPathComponent(name)
+      guard let info = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), info.isDirectory == true, info.isSymbolicLink != true,
+        let iterator = fm.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey], options: [.skipsPackageDescendants]) else { continue }
+      for case let url as URL in iterator {
+        guard let info = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey]) else { continue }
+        if info.isSymbolicLink == true || skip.contains(url.lastPathComponent) { iterator.skipDescendants(); continue }
+        if info.isDirectory == true { continue }
+        let relative = String(url.path.dropFirst(root.path.count + 1))
+        guard info.isRegularFile == true, relative.localizedCaseInsensitiveContains(query),
+          ["json", "env", "toml", "yaml", "yml", "ini"].contains(url.pathExtension.lowercased()) || url.lastPathComponent.hasPrefix(".env") else { continue }
+        guard url.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else { continue }
+        var present: [String] = []
+        if url.pathExtension.lowercased() == "json", (info.fileSize ?? 0) <= 65536,
+          let data = try? Data(contentsOf: url), let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+          present = names.filter { (value[$0] as? String)?.isEmpty == false }.sorted()
+        }
+        results.append(["path": relative, "bytes": info.fileSize ?? 0, "credential_fields_present": present, "secret_values_returned": false])
+      }
+    }
+    return results.sorted { a, b in
+      let ac = (a["credential_fields_present"] as? [String] ?? []).count, bc = (b["credential_fields_present"] as? [String] ?? []).count
+      return ac == bc ? (a["path"] as! String) < (b["path"] as! String) : ac > bc
+    }
+  }
   func files(_ excluded: [String] = []) throws -> [String] {
     guard let root else { throw Failure("Open a project first.") }
     let skips = Set(
@@ -239,6 +270,9 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
   var computerBaseGrants: Set<String> = ["files", "edits", "commands", "git"]
   var streams: [String: ModelStream] = [:]
   var tasks: [String: URLSessionDataTask] = [:]
+  lazy var historyStore = HistoryStore(workspace.storage)
+  let historyQueue = DispatchQueue(label: "CyMalikaHistory", qos: .userInitiated)
+  var historyLoaded = false
   var rendererRecoveryPending = false
   var commands: [String: String] = [:]
   var processes: [String: Process] = [:]
@@ -278,17 +312,43 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         try ModelCredentials.write(args)
         reply(id, true)
       case "loadState":
-        let data = try? Data(contentsOf: workspace.storage.appendingPathComponent("state.json"))
-        var state = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] ?? [:]
-        if rendererRecoveryPending {
-          state["runtimeNotice"] = "CyMalika recovered after its interface stopped. Pending work was cancelled; app access was disconnected. Saved conversations are in Chats. Reopen your project or reconnect an app before starting a new task."
-          rendererRecoveryPending = false
+        historyQueue.async {
+          do {
+            var state = try self.historyStore.load()
+            DispatchQueue.main.async {
+              self.historyLoaded = true
+              if self.rendererRecoveryPending {
+                state["runtimeNotice"] = "CyMalika recovered after its interface stopped. Pending actions were cancelled; saved conversations were preserved."
+                self.rendererRecoveryPending = false
+              }
+              self.reply(id, state)
+            }
+          } catch { self.reply(id, error: error.localizedDescription) }
         }
-        reply(id, state)
       case "saveState":
-        let data = try JSONSerialization.data(withJSONObject: args)
-        try data.write(to: workspace.storage.appendingPathComponent("state.json"), options: .atomic)
-        reply(id, true)
+        guard historyLoaded else { throw Failure("Saved conversations are still loading. No history was overwritten.") }
+        historyQueue.async {
+          do { try self.historyStore.save(args); self.reply(id, true) }
+          catch { self.reply(id, error: error.localizedDescription) }
+        }
+      case "archiveToolResult":
+        guard let text = args["text"] as? String else { throw Failure("Observation text is missing.") }
+        historyQueue.async {
+          do { self.reply(id, try self.historyStore.archive(text)) }
+          catch { self.reply(id, error: error.localizedDescription) }
+        }
+      case "readToolResult":
+        try policy.require("files")
+        let epoch = policy.epoch
+        historyQueue.async {
+          do {
+            let value = try self.historyStore.read(args)
+            DispatchQueue.main.async {
+              guard self.policy.epoch == epoch else { self.reply(id, error: "File access changed."); return }
+              self.reply(id, value)
+            }
+          } catch { self.reply(id, error: error.localizedDescription) }
+        }
       case "chooseProject":
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -326,6 +386,18 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             "path": path, "name": URL(fileURLWithPath: path).lastPathComponent,
             "files": try workspace.files(args["excludes"] as? [String] ?? []),
           ])
+      case "credentialInventory":
+        try policy.require("files")
+        let query = args["query"] as? String ?? ""
+        let epoch = policy.epoch
+        let scan = Workspace(storage: workspace.storage); scan.root = workspace.root
+        computerIOQueue.async {
+          do { let rows = try scan.credentialLocations(query); DispatchQueue.main.async {
+            guard self.policy.epoch == epoch, self.workspace.root == scan.root else { self.reply(id, error: "Credential discovery cancelled because the project or access changed."); return }
+            self.reply(id, rows)
+          } }
+          catch { DispatchQueue.main.async { self.reply(id, error: error.localizedDescription) } }
+        }
       case "listFiles":
         try policy.require("files")
         reply(id, try workspace.files(args["excludes"] as? [String] ?? []))
@@ -334,11 +406,16 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         reply(id, try workspace.read(args["path"] as? String ?? ""))
       case "search":
         try policy.require("files")
+        let epoch = policy.epoch
+        let scan = Workspace(storage: workspace.storage)
+        scan.root = workspace.root; scan.fullAccess = workspace.fullAccess
+        computerIOQueue.async {
+          do {
         let query = args["query"] as? String ?? ""
         guard !query.isEmpty else { throw Failure("Search needs a non-empty query.") }
         var hits: [[String: Any]] = []
         let pathFilter = args["path_contains"] as? String ?? ""
-        let searchPaths = try workspace.files(args["excludes"] as? [String] ?? []).filter {
+        let searchPaths = try scan.files(args["excludes"] as? [String] ?? []).filter {
           pathFilter.isEmpty || $0.localizedCaseInsensitiveContains(pathFilter)
         }.sorted {
           let a = ["md", "txt", "rst"].contains(URL(fileURLWithPath: $0).pathExtension.lowercased())
@@ -346,13 +423,30 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           return a == b ? $0 < $1 : !a
         }
         for path in searchPaths {
-          guard let text = try? workspace.read(path)["content"] as? String else { continue }
+          guard let text = try? scan.read(path)["content"] as? String else { continue }
           for (i, line) in text.components(separatedBy: "\n").enumerated()
           where line.localizedCaseInsensitiveContains(query) {
-            hits.append(["path": path, "line": i + 1, "text": line])
+            guard let match = line.range(of: query, options: .caseInsensitive) else { continue }
+            let start = line.index(match.lowerBound, offsetBy: -120, limitedBy: line.startIndex) ?? line.startIndex
+            let end = line.index(match.upperBound, offsetBy: 240, limitedBy: line.endIndex) ?? line.endIndex
+            hits.append(["path": path, "line": i + 1, "text": String(line[start..<end]),
+              "text_start_column": line.distance(from: line.startIndex, to: start) + 1,
+              "text_truncated": start != line.startIndex || end != line.endIndex, "line_characters": line.count])
           }
         }
-        reply(id, hits)
+
+            let data = try JSONSerialization.data(withJSONObject: hits)
+            let value: Any
+            if data.count > 16_384 {
+              var archived = try self.historyStore.archive(String(data: data, encoding: .utf8)!)
+              archived["match_count"] = hits.count; value = archived
+            } else { value = hits }
+            DispatchQueue.main.async {
+              guard self.policy.epoch == epoch else { self.reply(id, error: "File access changed."); return }
+              self.reply(id, value)
+            }
+          } catch { self.reply(id, error: error.localizedDescription) }
+        }
       case "prepareWrite":
         try policy.require("edits")
         reply(
@@ -583,6 +677,9 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         } else {
           reply(id, false)
         }
+      case "cancelStream":
+        if let streamID = args["streamId"] as? String { streams[streamID]?.cancel() }
+        reply(id, true)
       case "cancel":
         cancelWork()
         reply(id, true)
@@ -1114,6 +1211,14 @@ func selfTest() throws {
   guard try ws.read("large.txt")["content"] as? String == large + "edited" else { throw Failure("Large file edit failed") }
   _ = try ws.undo(largeEdit["id"] as! String)
   try FileManager.default.removeItem(at: root.appendingPathComponent("large.txt"))
+  let credentialFolder = root.appendingPathComponent(".local/hackerone-owner-connection")
+  try FileManager.default.createDirectory(at: credentialFolder, withIntermediateDirectories: true)
+  try "{\"version\":1,\"identifier\":\"fixture-user\",\"token\":\"fixture-secret-not-for-model\"}".write(to: credentialFolder.appendingPathComponent("credential.json"), atomically: true, encoding: .utf8)
+  let inventory = try ws.credentialLocations("hackerone")
+  let metadata = String(data: try JSONSerialization.data(withJSONObject: inventory), encoding: .utf8)!
+  guard inventory.count == 1, metadata.contains("credential.json"), !metadata.contains("fixture-secret-not-for-model"), !metadata.contains("fixture-user") else { throw Failure("Credential discovery exposed values or missed hidden credentials") }
+  try FileManager.default.removeItem(at: root.appendingPathComponent(".local"))
+
   let fullFixture = root.appendingPathComponent("node_modules")
   try FileManager.default.createDirectory(at: fullFixture, withIntermediateDirectories: true)
   try "fixture".write(to: fullFixture.appendingPathComponent("fixture.js"), atomically: true, encoding: .utf8)

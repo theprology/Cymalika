@@ -428,12 +428,33 @@ async function restoreCredential(s = settings) {
   });
   return typeof key === "string" ? key : "";
 }
+let stateLoaded = false,
+  savingState = false,
+  saveAgain = false;
 async function save() {
+  if (!stateLoaded) return;
+  if (savingState) {
+    saveAgain = true;
+    return;
+  }
+  savingState = true;
   try {
     await native("saveState", persisted());
   } catch (e) {
     toast("Could not save history: " + e.message);
+  } finally {
+    savingState = false;
+    if (saveAgain) {
+      saveAgain = false;
+      scheduleSave();
+    }
   }
+}
+async function storedToolResult(result, toolName) {
+  if (toolName === "read_tool_result") return result;
+  const text = JSON.stringify(result);
+  if (text && text.length > 16384) return native("archiveToolResult", { text });
+  return result;
 }
 function scheduleSave() {
   clearTimeout(saveTimer);
@@ -951,6 +972,11 @@ function showMessage(role, content, time = Date.now()) {
           : role === "error"
             ? "Something needs attention"
             : "Workspace note",
+    ),
+    elem(
+      "small",
+      "message-speaker-type",
+      role === "user" ? "Your message" : role === "assistant" ? "AI reply" : "",
     ),
     elem(
       "time",
@@ -1637,6 +1663,8 @@ async function tool(t, mode) {
         truncated: false,
       };
     }
+    case "read_tool_result":
+      return native("readToolResult", a);
     case "search_project": {
       const result = await native("search", {
         query: a.query,
@@ -1646,7 +1674,7 @@ async function tool(t, mode) {
       if (epoch !== taskEpoch) return { status: "stopped" };
       addActivity(
         "Searched project",
-        a.query + " · " + result.length + " matches",
+        a.query + " · " + (result.match_count ?? result.length) + " matches",
       );
       return result;
     }
@@ -1793,22 +1821,38 @@ async function send() {
   let textMode = settings.protocol === "text";
   const tools = allTools(mode);
   const continuousRecovery = settings.recoveryPolicy !== "pause";
+  const directServerTask =
+    !answerOnly && remoteTaskRoute(text, desk.remoteConnections);
+  const serverGuidance = directServerTask
+    ? "\nThis task concerns a saved server connection. Use remote_connections and remote_command to inspect the actual VPS first. Do not use web search to infer whether this server is running. Keep local source inspection separate from remote runtime evidence. Report connection errors accurately; do not claim a search result verifies deployment. Completed server outputs remain evidence even when older chat turns are compacted. When checks establish no deployed application code, no matching service/container and no responding endpoint, report the missing deployment as the blocker. Do not restart those checks just because their full outputs were compacted; use the actual progress ledger. Starting a nonexistent deployment is not possible until code and configuration are deployed."
+    : "";
   let emptyResponseAttempts = 0,
     transientAttempts = 0;
   let completed = false;
   let actionRecovery = 0;
   let verificationRecovery = 0;
+  let deploymentRecovery = 0;
+  let deploymentRecoveryToolCount = -1;
   let formatRecovery = 0;
   let formatExhausted = false;
   let contextCompactionReported = false;
   let contextAdaptationReported = false;
-  let preferredTools = [];
+  let preferredTools = [
+    ...new Set([
+      ...(directServerTask
+        ? ["remote_connections", "server_status", "remote_command"]
+        : []),
+      ...tools
+        .filter((t) => text.toLowerCase().includes(t.name.toLowerCase()))
+        .map((t) => t.name),
+    ]),
+  ];
   let turnContext = Number(settings.context);
   let analysisReady = false;
   let reportTail = "",
     emptyReportRetries = 0;
   let taskNotes = "",
-    historyWasCompacted = false,
+    lastReservedTokens = 0,
     checkpointToolCount = 0;
   const progressReplies = new Set();
   let stalledRounds = 0;
@@ -1819,16 +1863,22 @@ async function send() {
   let desktopRecovery = 0;
   const taskTools = [];
   let checkpointReads = [];
+  const actionText = text.replace(
+    /\b(?:do not|don’t|don't|never)\b[^.!?\n]*/gi,
+    "",
+  );
   const recallOnly = isProjectRecallTask(text);
+  const credentialLookupOnly = isCredentialLocationTask(text);
   const needsEvidence =
     !!project &&
     !recallOnly &&
+    !credentialLookupOnly &&
     (!projectRecall(chats, project.path, current.id) ||
       /\b(check|verify|analyse|analyze|inspect|review|latest|current|changed|audit|run)\b/i.test(
-        text,
+        actionText,
       )) &&
     /\b(project|codebase|wired|scanner|security tools|ready|readiness)\b/i.test(
-      text,
+      actionText,
     );
   const canonical = (value) =>
     JSON.stringify(value, (_, v) =>
@@ -1839,10 +1889,7 @@ async function send() {
         : v,
     );
   let actionAttempted = false;
-  const actionText = text.replace(
-    /\b(?:do not|don’t|don't|never)\b[^.!?\n]*/gi,
-    "",
-  );
+
   const progressOnly = (reply) =>
     reply.length < 400 &&
     /\b(let me|i will|i'll)\s+(check|inspect|look|search|explore|review|verify|read|investigate)\b/i.test(
@@ -1851,10 +1898,21 @@ async function send() {
   const needsAction =
     mode === "build" &&
     !isReadOnlyAnalysis(text) &&
-    /\b(edit|fix|change|update|rename|refactor|repair|create|implement|write|add|remove|delete|replace|run|test|click|type|open|build|navigate|browse|visit|control|save|export)\b/i.test(
+    /\b(edit|fix|change|update|rename|refactor|repair|create|implement|write|add|remove|delete|replace|run|test|deploy|redeploy|install|restart|click|type|open|build|navigate|browse|visit|control|save|export)\b/i.test(
       actionText,
     );
   try {
+    if (directServerTask && !tools.some((t) => t.name === "remote_command")) {
+      const explanation =
+        mode !== "build"
+          ? "Your VPS connection is saved, but this chat is in " +
+            (mode === "ask" ? "Ask" : "Plan") +
+            " mode, which cannot run server commands. Choose Build to let me check or start the engine directly on Hostinger. This message has not checked or changed the server."
+          : "Your VPS connection is saved, but command access is off. Enable command access to inspect the server directly. No server check has run.";
+      record("assistant", explanation);
+      current.messages.push({ role: "assistant", content: explanation });
+      return;
+    }
     for (
       let round = 0;
       Number(settings.rounds) === 0 || round < Number(settings.rounds);
@@ -1862,7 +1920,12 @@ async function send() {
     ) {
       if (epoch !== taskEpoch) return;
       if (cancelled) break;
-      if (historyWasCompacted && taskTools.length - checkpointToolCount >= 6) {
+      if (
+        taskTools.length - checkpointToolCount >= 6 &&
+        trimHistory(current.messages.slice(taskMessageStart), turnContext, {
+          reservedTokens: lastReservedTokens,
+        }).compacted
+      ) {
         const checkpointEvidence = taskTools.slice(checkpointToolCount);
         checkpointToolCount = taskTools.length;
         $("busyText").textContent = "Preserving findings with your model…";
@@ -1872,7 +1935,7 @@ async function send() {
               {
                 ...settings,
                 context: turnContext,
-                maxTokens: settings.maxTokens,
+                maxTokens: 1200,
               },
               checkpointMessages(
                 text,
@@ -1886,6 +1949,7 @@ async function send() {
             ),
             settings.provider,
             false,
+            { internal: true, timeout: 90 },
           );
           if (epoch !== taskEpoch) return;
           if (cancelled) break;
@@ -1981,8 +2045,18 @@ async function send() {
           );
         }
       }
-      const permittedForTurn =
+      let permittedForTurn =
         answerOnly || analysisReady ? [] : progress.tools(allTools(mode));
+      if (
+        directServerTask &&
+        !taskTools.some((t) =>
+          ["remote_command", "server_status", "server_logs"].includes(t.name),
+        )
+      )
+        permittedForTurn = permittedForTurn.filter(
+          (t) =>
+            !t.name.startsWith("browser_") && t.name !== "computer_navigate",
+        );
       const turn = fitModelTurn({
         mode,
         project: project?.path,
@@ -1994,6 +2068,7 @@ async function send() {
         task: text,
         notes:
           taskNotes +
+          serverGuidance +
           (recallOnly
             ? "\nThis is a memory-recall question. Use saved conversation/history as historical evidence. Do not restart project discovery or fresh file analysis unless the user also requests a current check. State that remembered findings are not newly verified."
             : "") +
@@ -2028,6 +2103,7 @@ async function send() {
       );
       current.lastSystemPrompt = system;
       const reservedTokens = turn.reservedTokens;
+      lastReservedTokens = reservedTokens;
       if (turn.adapted && !contextAdaptationReported) {
         contextAdaptationReported = true;
         addActivity(
@@ -2038,7 +2114,6 @@ async function send() {
       const history = trimHistory(current.messages, turnContext, {
         reservedTokens,
       });
-      historyWasCompacted = history.compacted || history.omitted > 0;
       if (history.compacted && !contextCompactionReported) {
         contextCompactionReported = true;
         addActivity(
@@ -2069,12 +2144,7 @@ async function send() {
           );
         } catch (e) {
           if (epoch !== taskEpoch) return;
-          if (
-            continuousRecovery &&
-            /timed out|timeout|network|fetch failed|API (429|500|502|503|504)|temporarily unavailable|connection reset/i.test(
-              e.message,
-            )
-          ) {
+          if (continuousRecovery && isRetryableModelTransportError(e)) {
             transientAttempts++;
             addActivity("Provider connection — retrying same model", e.message);
             $("busyText").textContent =
@@ -2142,7 +2212,6 @@ async function send() {
             break;
           }
           formatRecovery++;
-          if (settings.protocol === "auto") textMode = true;
           current.messages.push({
             role: "user",
             internal: true,
@@ -2278,6 +2347,37 @@ async function send() {
           continue;
         }
         if (
+          directServerTask &&
+          !answerOnly &&
+          !progress.hasBlocker &&
+          deploymentContinuation(text, answer.content, access.computerAccess)
+        ) {
+          current.messages.push({ role: "assistant", content: answer.content });
+          if (deploymentRecoveryToolCount === taskTools.length)
+            deploymentRecovery++;
+          else deploymentRecovery = 0;
+          deploymentRecoveryToolCount = taskTools.length;
+          if (deploymentRecovery >= 2) {
+            const incomplete =
+              "Deployment is incomplete: the model repeatedly deferred the already-authorized work. No deployment success is claimed. Completed evidence is preserved in Activity.";
+            record("assistant", incomplete);
+            current.messages.push({ role: "assistant", content: incomplete });
+            completed = true;
+            break;
+          }
+          current.messages.push({
+            role: "user",
+            internal: true,
+            content:
+              "The current user requested deployment, not another status report. Full access is already enabled. Your response deferred that authorized work. An empty remote app directory is a deployment step, not a reason to ask for the same go-ahead again: inspect the available local source and deployment configuration, prepare the required artifact/configuration, transfer through the saved connection and perform the next justified step. Use actual tool results to verify startup and health; do not claim deployment from inspection commands or demo tests. Do not repeat completed server inventories. If a specific credential, target decision or actual tool failure prevents progress, state exactly what is missing and what discovery you performed; do not invent credentials, bypass a denied action, reset data or change the requested scope.",
+          });
+          addActivity(
+            "Continuing authorized deployment",
+            "The model deferred work that was already requested. Continuing with the same model and completed evidence.",
+          );
+          continue;
+        }
+        if (
           needsAction &&
           !answerOnly &&
           !progress.hasBlocker &&
@@ -2370,6 +2470,10 @@ async function send() {
             "request_edit",
             "request_command",
             "remote_command",
+            "server_status",
+            "server_logs",
+            "run_checks",
+            "git_checkpoint",
             "computer_action",
             "browser_action",
             "browser_open",
@@ -2443,10 +2547,13 @@ async function send() {
               )
                 formatRecovery = 0;
               if (
-                (t.name === "read_file" && !result?.error) ||
+                (["read_file", "code_symbols"].includes(t.name) &&
+                  !result?.error) ||
                 terminalInspectionEvidence(t, result).length
               ) {
-                for (const path of t.name === "read_file"
+                for (const path of ["read_file", "code_symbols"].includes(
+                  t.name,
+                )
                   ? [t.args?.path]
                   : terminalInspectionEvidence(t, result))
                   readPaths.add(path);
@@ -2464,7 +2571,7 @@ async function send() {
           role: "tool",
           name: t.name,
           callId: t.id,
-          content: JSON.stringify(result),
+          content: JSON.stringify(await storedToolResult(result, t.name)),
         });
         if (epoch !== taskEpoch) return;
         if (cancelled) break;
@@ -3026,6 +3133,8 @@ async function init() {
     renderProjects();
     renderFiles();
     await resumeSavedSession(stored);
+    stateLoaded = true;
+    $("startupLoading")?.remove?.();
     if (stored.runtimeNotice) record("notice", stored.runtimeNotice);
     updateContext();
     await refreshModels();
@@ -3033,6 +3142,20 @@ async function init() {
     else if (!settings.model) settingsOpen();
   } catch (e) {
     failure(e);
+    if (!stateLoaded) {
+      const loading = $("startupLoading");
+      loading?.replaceChildren(
+        elem("strong", "", "Your saved history could not be opened"),
+        elem(
+          "span",
+          "",
+          "Your original history has not been overwritten. " + e.message,
+        ),
+        button("Retry loading", "button", () => init()),
+      );
+    }
+  } finally {
+    if (stateLoaded) $("startupLoading")?.remove?.();
   }
 }
 init();

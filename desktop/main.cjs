@@ -1,3 +1,4 @@
+const { HistoryStore } = require("./history-store.cjs");
 const {
   app,
   BrowserWindow,
@@ -29,7 +30,8 @@ const { Computer } = require("./computer.cjs");
 const { PersonalFiles } = require("./personal-files.cjs");
 const { resetAfterRendererFailure } = require("./recovery.cjs");
 const captureAllowedWindow = require("./capture.cjs");
-let win, workspace, browser, computer, personalFiles;
+let win, workspace, browser, computer, personalFiles, historyStore;
+let historyLoaded = false;
 let computerBaseGrants = new Set(["files", "edits", "commands", "git"]);
 let rendererNotice = "",
   quitting = false;
@@ -121,7 +123,8 @@ async function handle(action, a, id) {
     case "setCoffee":
       return coffee.setEnabled(a.enabled);
     case "loadState": {
-      const state = await workspace.readJSON("state.json", {});
+      const state = await historyStore.run("load");
+      historyLoaded = true;
       if (rendererNotice) {
         state.runtimeNotice = rendererNotice;
         rendererNotice = "";
@@ -129,9 +132,20 @@ async function handle(action, a, id) {
       return state;
     }
     case "saveState": {
-      await workspace.writeJSON("state.json", a);
+      if (!historyLoaded)
+        throw Error(
+          "Saved conversations are still loading. No history was overwritten.",
+        );
+      await historyStore.run("save", a);
       return true;
     }
+    case "archiveToolResult":
+      return historyStore.run("archive", a);
+    case "readToolResult":
+      workspace.require("files");
+      return historyStore.run("read", a);
+    case "credentialInventory":
+      return workspace.credentialLocations(a.query);
     case "chooseProject": {
       const r = await dialog.showOpenDialog(win, {
         properties: ["openDirectory"],
@@ -164,7 +178,20 @@ async function handle(action, a, id) {
       return workspace.read(a.path);
     case "search":
       workspace.require("files");
-      return workspace.search(a.query, a.excludes, a.path_contains);
+      {
+        const result = await workspace.search(
+          a.query,
+          a.excludes,
+          a.path_contains,
+        );
+        const text = JSON.stringify(result);
+        return Buffer.byteLength(text) > 16384
+          ? {
+              ...(await historyStore.run("archive", { text })),
+              match_count: result.length,
+            }
+          : result;
+      }
     case "prepareWrite":
       workspace.require("edits");
       return workspace.prepare(a.path, a.content, a.expected_hash);
@@ -402,6 +429,9 @@ async function handle(action, a, id) {
     case "revealProject":
       if (workspace.root) await shell.openPath(workspace.root);
       return true;
+    case "cancelStream":
+      tasks.get(a.streamId)?.abort();
+      return true;
     case "cancel":
       cancel();
       return true;
@@ -421,6 +451,7 @@ async function createWindow() {
     path.join(app.getPath("userData"), "local-models"),
   );
   workspace = new Workspace(path.join(app.getPath("userData"), "workspace"));
+  historyStore = new HistoryStore(workspace.storage);
   await workspace.init();
   win = new BrowserWindow({
     width: 1440,

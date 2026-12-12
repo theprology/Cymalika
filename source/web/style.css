@@ -3225,3 +3225,94 @@ body[data-app-colour][data-theme="hacker"] {
   width: 100%;
   min-width: 0;
 }
+
+.startup-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  background: #111315;
+  color: #e9ece9;
+  font: 16px system-ui;
+}
+.startup-loading span {
+  color: #aeb5af;
+  max-width: 420px;
+  text-align: center;
+  line-height: 1.6;
+}
+
+/* Speaker colors stay distinct when the app accent changes. */
+body {
+  --chat-user-bg: #193b60;
+  --chat-user-text: #f3f8ff;
+  --chat-user-line: #7ba8d6;
+  --chat-reply-text: #edf0f5;
+  --chat-reply-label: #9cdec5;
+}
+body[data-theme="light"] {
+  --chat-user-bg: #e4efff;
+  --chat-user-text: #17355c;
+  --chat-user-line: #5277a9;
+  --chat-reply-text: #202a38;
+  --chat-reply-label: #17674f;
+}
+.message.user {
+  width: fit-content;
+  min-width: min(260px, 100%);
+  max-width: min(88%, 860px);
+  margin-left: auto;
+  margin-right: 0;
+}
+.message.user .message-meta {
+  color: var(--chat-user-text);
+}
+.message.user .message-meta > span:not(.avatar) {
+  color: var(--chat-user-line);
+  font-weight: 700;
+}
+.message.user .message-body {
+  background: var(--chat-user-bg);
+  color: var(--chat-user-text);
+  border-color: var(--chat-user-line);
+  border-radius: 16px 4px 16px 16px;
+}
+.message.user .avatar {
+  background: var(--chat-user-bg);
+  color: var(--chat-user-text);
+  border-color: var(--chat-user-line);
+}
+.message.assistant {
+  margin-left: 0;
+  margin-right: auto;
+}
+.message.assistant .message-body {
+  color: var(--chat-reply-text);
+  border-left: 3px solid var(--chat-reply-label);
+  padding-left: 18px;
+}
+.message.assistant .assistant-name,
+.message.assistant .avatar {
+  color: var(--chat-reply-label);
+}
+.message-speaker-type {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .message.user {
+    max-width: 96%;
+  }
+  .message.assistant .message-body {
+    padding-left: 12px;
+  }
+}
+
+.message.assistant .message-body :is(strong, h1, h2, h3, h4, h5, h6) {
+  color: inherit;
+}

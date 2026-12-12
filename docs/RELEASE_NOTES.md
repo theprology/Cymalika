@@ -1,3 +1,71 @@
+## 0.6.42
+
+- Continue explicitly requested deployments when Full access is on instead of accepting inspection-only deferrals or asking for the same go-ahead again. Preserve real blockers and specific missing-input questions. Repeated no-progress deferrals are reported as incomplete rather than success.
+- Accept an enabled SSH connection by ID or its exact unique display name; ambiguous or disabled names remain rejected.
+
+## 0.6.41
+
+- Generate optional working notes only when the active task is compacted, not when completed prior conversations are omitted. Do not instruct the model to repeat runtime checks after compaction; completed ledger evidence remains usable.
+
+## 0.6.40
+
+- Preserve actual remote command output in the progress ledger ahead of command text, including empty/negative results. Keep ledger JSON complete during compaction so the model can conclude from completed server checks.
+
+## 0.6.39
+
+- Bound optional working-note requests to 90 seconds and 1,200 output tokens; continue from actual tool history if note generation fails.
+- Accept compatible DSML delimiter spacing and reject malformed action/result echoes instead of showing them as answers.
+- Keep native tool calling during format recovery rather than switching protocols after malformed output.
+
+## 0.6.38
+
+- Finish credential-location questions from actual metadata evidence without forcing unrelated source reads.
+- Prioritize credential-shaped files over review/evidence files in the discovery result; report the actual scan count separately.
+
+## 0.6.37
+
+- Discover saved credential locations in hidden project configuration folders before asking users to provide another token. Return paths and field-presence metadata without secret values.
+- Keep credential discovery project-scoped, reject symlink escapes and discard results after project/access changes. Support the same native and text-action tool formats.
+
+## 0.6.36
+
+- Add source maps, lexical symbols and reference searches, project check discovery, check execution with actual exit status, saved-server status and logs, project-scoped memory search and explicit-file Git checkpoints.
+- Show available tools in Workbench → Toolbox. Native and structured-text compatibility modes share the same tool handlers and permissions.
+- Do not call symbol results full-source reads or treat a combined command's final exit code as proof that all checks passed.
+- Keep tool discovery compact enough for smaller contexts and prioritize explicitly requested tool schemas.
+
+## 0.6.35
+
+- Explain when Ask/Plan mode cannot run SSH commands for a saved-server task, instead of silently falling back to web searches.
+- Prefer direct saved-VPS tools for operational server tasks. Offer browser tools after a direct server attempt; preserve explicit browser requests and explanatory questions.
+
+## 0.6.34
+
+- Show browser loading status, page-load failures and renderer crashes instead of leaving a blank window without an explanation. Keep Reload available after a failed initial navigation.
+- Report unfinished or failed browser loads to the model instead of returning an empty page as successful evidence.
+- Keep browser navigation within the granted website scope on redirects.
+
+## 0.6.33
+
+- Distinguish user messages with right-aligned blue bubbles and an explicit Your message label. Assistant replies use a separate left-aligned style and AI reply label, preserving the chosen assistant name.
+- Keep speaker colors separate from app accent colors across light, dark and hacker themes.
+- Use plain-English explanations by default, including when context management compacts built-in instructions.
+
+## 0.6.32
+
+- Recover automatically from provider stream parsing and connection failures using a complete response from the same model. Completed tool evidence stays in the task; partial tool calls are discarded.
+- Cancel only the failed model stream when its events are malformed, preserving other operations and access permissions.
+- Keep subsequent requests to the affected connection in non-streaming mode for the current app session. Stop and authentication failures do not trigger this fallback.
+
+## 0.6.31
+
+- Fixes blank startup and freezes caused by repeatedly loading and saving very large tool observations inside the main history file.
+- Archives large observations losslessly on disk, deduplicates identical output and keeps compact references in chat history. The model can page through the complete original observation using `read_tool_result`.
+- Migrates existing saved history while preserving an exact original backup, all conversations, model settings and session selection.
+- Moves Mac history loading/saving and project search off the interface thread; Electron history storage uses a separate worker. Saves are serialized and changes during a save are coalesced.
+- Search returns contextual match previews instead of copying complete generated-file lines into every result; full source remains available through file tools. Large match sets are archived instead of flooding the interface.
+- Shows startup progress and protects existing history from being overwritten when loading fails. A slow model-provider refresh no longer keeps the startup screen over the workspace.
+
 ## 0.6.30
 
 This release brings the current Mac, Windows and Linux source together with the accumulated updates since 0.6.3.
