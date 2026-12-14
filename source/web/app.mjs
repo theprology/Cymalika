@@ -2601,7 +2601,20 @@ async function send() {
         if (mode === "ask" && readCount > 0 && !continuousRecovery) break;
         // Repetition is a planning failure, not evidence that native tools are unsupported.
         // Preserve the working protocol while narrowing the offered tools.
-        if (recovery.exhausted && !continuousRecovery) break;
+        if (recovery.exhausted) {
+          const goal = currentGoal();
+          const goalText = String(goal?.title || goal?.description || "the original user goal").slice(0, 600);
+          const stopNotice =
+            "CyMalika paused this model after a prolonged repetition loop. Return to the active goal: " +
+            goalText +
+            ". Use the completed tool evidence and approvals already preserved, choose one unfinished step, and do not repeat completed reads, searches, or commands. If the goal is already satisfied, report the result now.";
+          current.messages.push({ role: "user", internal: true, content: stopNotice });
+          record("notice", stopNotice);
+          addActivity("Model paused after repeated actions", "Active goal restored; completed work and approvals preserved.", true);
+          // Stop continuous recovery as well: a long repetition streak is a
+          // planning failure, not a reason to keep sending the same model more turns.
+          break;
+        }
       }
       if (pendingComputerImages.length && !cancelled) {
         current.messages.push({

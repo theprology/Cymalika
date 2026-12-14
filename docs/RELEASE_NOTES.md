@@ -362,3 +362,9 @@ Normal operating-system permissions apply. Windows protected/elevated windows an
 ## 0.6.27 — Saved server connections
 
 Added VPS/SSH profiles, connection tests, enable/disable controls and model tools for remote shell commands. Existing SSH aliases, agents and private-key paths are supported on macOS, Windows and Linux with OpenSSH installed. Full access executes remote commands directly; normal review includes the server and command. Host keys remain strictly checked. Model settings and existing chats are preserved. Password-only and interactive MFA SSH sessions are not supported.
+## 0.6.43
+
+- Pause the model after a prolonged repeated-action loop.
+- Restore the active goal and preserved evidence in the recovery message.
+- Stop continuous recovery from sending the same model more repeated turns.
+
